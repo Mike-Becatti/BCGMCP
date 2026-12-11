@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "home-mcp-server"
+version = "0.2.0"
+description = "Personal Home MCP Server integrating YNAB MCP with selectable access"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+home-mcp-server = "home_mcp_server.server:main"
+
+[tool.setuptools.packages.find]
+include = ["home_mcp_server*"]

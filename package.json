@@ -1,0 +1,6 @@
+{
+  "name": "home-mcp-server-bridge",
+  "private": true,
+  "version": "0.2.0",
+  "dependencies": { "mcp-remote": "0.18.1" }
+}
