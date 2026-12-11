@@ -4,6 +4,8 @@ A personal Home MCP Server that runs locally over stdio. The active default back
 is the existing `ynab-local-api`, using its PAT configuration. It exposes exactly three
 read tools: `ynab_list_plans`, `ynab_list_categories`, and `ynab_get_month_summary`.
 
+Optional integrations add board-locked Trello tools and project-locked Todoist tools.
+
 ## Trello Home board
 
 Trello support is optional and board-locked. Read-only mode adds
@@ -35,6 +37,44 @@ when it is explicitly set to `read-write`.
 This key/token flow is a limited bootstrap for the board-scoped service account.
 Before onboarding general family users, migrate interactive user connections to
 Trello OAuth 2.0 and retain the server-side family authorization layer.
+
+## Todoist daily routines
+
+Todoist support is optional and locked to the exact project ID and name
+**BCG Daily Routines**. Read-only mode can inspect the project/collaborators and list
+active tasks, optionally by label. Explicit read-write mode also permits creating and
+updating routines, completing them, and reopening completed tasks. There is no delete
+tool and no operation can move a task into another project.
+
+Use labels for people and categories. A routine's `due_string` accepts Todoist natural
+language such as `every day at 8am`; completing a recurring routine uses Todoist's
+`close` endpoint, which advances the same task to its next occurrence.
+
+Open the local credential form and paste the API token from the BCG MCP Todoist
+account's **Settings → Integrations → Developer** page:
+
+```powershell
+.\setup-todoist-credentials.ps1
+```
+
+The form sends the token only to Todoist to verify access, finds exactly one project
+named `BCG Daily Routines`, and writes the token plus the returned opaque project ID
+to the git-ignored local `.env`. It preserves existing Trello settings. Do not paste
+the token into chat or commit it.
+
+Equivalent environment variables are:
+
+```powershell
+$env:HOME_MCP_TODOIST_TOKEN = '<bcg-mcp-api-token>'
+$env:HOME_MCP_TODOIST_PROJECT_ID = '<opaque-project-id>'
+$env:HOME_MCP_TODOIST_PROJECT_NAME = 'BCG Daily Routines'
+$env:HOME_MCP_TODOIST_ACCESS = 'read-write'
+```
+
+The token is carried only in the `Authorization: Bearer` header. Each operation uses
+the fixed project ID; every write verifies the project name and verifies any supplied
+task belongs to that project before mutation. `HOME_MCP_TODOIST_ACCESS` defaults to
+`read-only`; write tools are registered only when it is explicitly `read-write`.
 
 ## My Budget-only lock
 
@@ -216,6 +256,8 @@ the experimental OAuth bridge; no fallback switches authentication automatically
 - [YNAB MCP contract and access modes](https://api.ynab.com/#mcp-server)
 - [YNAB connection and permission guide](https://support.ynab.com/en_us/mcp-S1wvNaXAMe)
 - [mcp-remote OAuth bridge](https://github.com/punkpeye/mcp-remote)
+- [Todoist API v1](https://developer.todoist.com/api/v1/)
+- [Todoist OpenAPI specification](https://developer.todoist.com/openapi.json)
 
 Public YNAB discovery verified December 10, 2026: resource `https://api.ynab.com/mcp`,
 authorization server `https://app.ynab.com`, scope `mcp`, dynamic registration at

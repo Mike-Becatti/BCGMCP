@@ -5,14 +5,19 @@ param(
 $ErrorActionPreference = "Stop"
 Set-Location -LiteralPath $PSScriptRoot
 
-# Load only the Home MCP Trello settings from the ignored local .env file.
+# Load only allowlisted Home MCP integration settings from the ignored local .env file.
 # Values are treated as literal text; the file is never executed as PowerShell.
-$trelloEnvironmentNames = @(
+$integrationEnvironmentNames = @(
     "HOME_MCP_TRELLO_API_KEY",
     "HOME_MCP_TRELLO_TOKEN",
     "HOME_MCP_TRELLO_BOARD_SHORT_LINK",
     "HOME_MCP_TRELLO_TIMEOUT_SECONDS",
-    "HOME_MCP_TRELLO_ACCESS"
+    "HOME_MCP_TRELLO_ACCESS",
+    "HOME_MCP_TODOIST_TOKEN",
+    "HOME_MCP_TODOIST_PROJECT_ID",
+    "HOME_MCP_TODOIST_PROJECT_NAME",
+    "HOME_MCP_TODOIST_TIMEOUT_SECONDS",
+    "HOME_MCP_TODOIST_ACCESS"
 )
 $localEnvironmentFile = Join-Path $PSScriptRoot ".env"
 if ($env:HOME_MCP_SKIP_LOCAL_ENV_FILE -ne "1" -and (Test-Path -LiteralPath $localEnvironmentFile)) {
@@ -26,7 +31,7 @@ if ($env:HOME_MCP_SKIP_LOCAL_ENV_FILE -ne "1" -and (Test-Path -LiteralPath $loca
             continue
         }
         $name = $parts[0].Trim()
-        if ($trelloEnvironmentNames -notcontains $name -or (Test-Path "Env:$name")) {
+        if ($integrationEnvironmentNames -notcontains $name -or (Test-Path "Env:$name")) {
             continue
         }
         $value = $parts[1].Trim()

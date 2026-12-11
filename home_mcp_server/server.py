@@ -20,10 +20,16 @@ from .trello import (
     TrelloSettings,
     call_trello_tool,
 )
+from .todoist import (
+    TODOIST_TOOLS,
+    TodoistClient,
+    TodoistSettings,
+    call_todoist_tool,
+)
 
 
 SERVER_NAME = "home-mcp-server"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.3.0"
 DEFAULT_PROTOCOL_VERSION = "2025-06-18"
 PLAN_ID_PATTERN = re.compile(r"^(?:last-used|default|[A-Za-z0-9-]+)$")
 MONTH_PATTERN = re.compile(r"^(?:current|\d{4}-\d{2}-01)$")
@@ -122,6 +128,7 @@ class UpstreamError(Exception):
 class HomeClients:
     ynab: "YnabReadClient"
     trello: TrelloReadClient | None = None
+    todoist: TodoistClient | None = None
 
 
 class YnabReadClient:
@@ -235,8 +242,9 @@ def _dispatch(message: dict[str, Any], client: HomeClients | OfficialYnab) -> di
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                 "instructions": (
-                    "Personal YNAB tools with locally configured access. Do not register these "
-                    "financial tools for shared family use without approved per-user authorization."
+                    "BCG home tools with locally configured access. YNAB remains personal-only; "
+                    "do not register financial tools for shared family use without approved "
+                    "per-user authorization. Trello and Todoist are locked to configured BCG stores."
                 ),
             },
         )
@@ -258,6 +266,13 @@ def _dispatch(message: dict[str, Any], client: HomeClients | OfficialYnab) -> di
                 if client.trello.write_enabled or tool["annotations"]["readOnlyHint"]
             ]
             tools.extend(copy.deepcopy(trello_tools))
+        if client.todoist is not None:
+            todoist_tools = [
+                tool
+                for tool in TODOIST_TOOLS
+                if client.todoist.write_enabled or tool["annotations"]["readOnlyHint"]
+            ]
+            tools.extend(copy.deepcopy(todoist_tools))
         return _jsonrpc_result(request_id, {"tools": tools})
     if method == "tools/call":
         if not isinstance(params, dict) or not isinstance(params.get("name"), str):
@@ -274,6 +289,11 @@ def _dispatch(message: dict[str, Any], client: HomeClients | OfficialYnab) -> di
                 result = _tool_error("Trello is not configured for this Home MCP process.")
             else:
                 result = call_trello_tool(client.trello, name, params.get("arguments", {}))
+        elif name.startswith("todoist_"):
+            if client.todoist is None:
+                result = _tool_error("Todoist is not configured for this Home MCP process.")
+            else:
+                result = call_todoist_tool(client.todoist, name, params.get("arguments", {}))
         else:
             result = call_tool(client.ynab, name, params.get("arguments", {}))
         return _jsonrpc_result(request_id, result)
@@ -410,6 +430,11 @@ def main() -> None:
                 trello=(
                     TrelloReadClient(trello_settings)
                     if (trello_settings := TrelloSettings.optional_from_env()) is not None
+                    else None
+                ),
+                todoist=(
+                    TodoistClient(todoist_settings)
+                    if (todoist_settings := TodoistSettings.optional_from_env()) is not None
                     else None
                 ),
             )

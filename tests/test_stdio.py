@@ -86,7 +86,7 @@ class SyntheticYnabHandler(BaseHTTPRequestHandler):
 
 
 class McpProcess:
-    def __init__(self, upstream_url: str) -> None:
+    def __init__(self, upstream_url: str, extra_environment: dict[str, str] | None = None) -> None:
         environment = os.environ.copy()
         environment["HOME_MCP_YNAB_BACKEND"] = "local-api"
         environment["HOME_MCP_YNAB_SCOPE_FILE"] = str(PROJECT_ROOT / "tests/fixtures/ynab-scope.json")
@@ -97,6 +97,8 @@ class McpProcess:
         # Keep this YNAB-only integration test independent from any ignored
         # developer credentials in the workspace's local .env file.
         environment["HOME_MCP_SKIP_LOCAL_ENV_FILE"] = "1"
+        if extra_environment:
+            environment.update(extra_environment)
         self.process = subprocess.Popen(
             [
                 "powershell.exe",
@@ -259,6 +261,33 @@ class McpStdioTests(unittest.TestCase):
             field = tool["inputSchema"]["properties"]["plan_id"]
             self.assertEqual(field["enum"], ["plan-1"])
             self.assertEqual(field["default"], "plan-1")
+
+    def test_todoist_catalog_is_registered_only_when_explicitly_configured(self):
+        self.mcp.close()
+        self.mcp = McpProcess(
+            self.upstream_url,
+            {
+                "HOME_MCP_TODOIST_TOKEN": "syntheticTodoistToken1234567890",
+                "HOME_MCP_TODOIST_PROJECT_ID": "project123456",
+                "HOME_MCP_TODOIST_PROJECT_NAME": "BCG Daily Routines",
+                "HOME_MCP_TODOIST_ACCESS": "read-write",
+            },
+        )
+        tools = self.mcp.request(1, "tools/list")["result"]["tools"]
+        todoist_tools = [tool for tool in tools if tool["name"].startswith("todoist_")]
+        self.assertEqual(
+            [tool["name"] for tool in todoist_tools],
+            [
+                "todoist_get_daily_routines_snapshot",
+                "todoist_list_daily_routines",
+                "todoist_create_daily_routine",
+                "todoist_update_daily_routine",
+                "todoist_complete_daily_routine",
+                "todoist_reopen_daily_routine",
+            ],
+        )
+        self.assertTrue(todoist_tools[0]["annotations"]["readOnlyHint"])
+        self.assertFalse(todoist_tools[-1]["annotations"]["readOnlyHint"])
 
 
 if __name__ == "__main__":

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "home-mcp-server"
-version = "0.2.0"
-description = "Personal Home MCP Server integrating YNAB MCP with selectable access"
+version = "0.3.0"
+description = "BCG Home MCP Server integrating YNAB, Trello, and Todoist"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []

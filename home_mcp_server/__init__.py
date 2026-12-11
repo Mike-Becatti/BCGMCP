@@ -1,3 +1,3 @@
-"""Personal, local-only Home MCP Server."""
+"""Local BCG Home MCP Server."""
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
