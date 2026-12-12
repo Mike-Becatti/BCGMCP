@@ -10,6 +10,11 @@ from typing import Any
 
 REQUEST_CONTEXT_META_KEY = "com.becatti.bcgmcp/request-context"
 PROPOSAL_META_KEY = "com.becatti.bcgmcp/proposal"
+REQUEST_TIMEOUT_SECONDS = 30.0
+RETIREMENT_TIMEOUT_SECONDS = 3.0
+# Maximum encoded JSON-RPC response frame, INCLUDING its terminating LF.
+# This is independent of the much smaller model input budget.
+MAX_RESPONSE_FRAME_BYTES = 8 * 1024 * 1024
 
 
 _FAMILY_CHILD_ENVIRONMENT = frozenset(
@@ -58,6 +63,18 @@ class McpError(RuntimeError):
         self.ambiguous = ambiguous
 
 
+class McpCancelledError(asyncio.CancelledError):
+    """Cancellation retaining whether this request's frame may have been sent."""
+
+    def __init__(self, *, ambiguous: bool) -> None:
+        super().__init__("MCP request cancelled.")
+        self.ambiguous = ambiguous
+
+
+class _StreamError(McpError):
+    """The child stream cannot safely service another request."""
+
+
 def family_child_environment(source: dict[str, str] | None = None) -> dict[str, str]:
     parent = source if source is not None else os.environ
     environment = {
@@ -93,56 +110,158 @@ class StdioMcpClient:
         self._lock = asyncio.Lock()
         self._request_id = 0
         self._stderr_task: asyncio.Task[None] | None = None
+        self._spawn_task: asyncio.Task[asyncio.subprocess.Process] | None = None
+        self._retirement: asyncio.Task[None] | None = None
 
     async def close(self) -> None:
-        process = self._process
-        self._process = None
-        if process and process.returncode is None:
-            process.terminate()
+        await asyncio.wait_for(self._lock.acquire(), REQUEST_TIMEOUT_SECONDS)
+        try:
+            await self._retire_locked()
+        finally:
+            self._lock.release()
+
+    async def _retire_locked(self) -> None:
+        # Detach before awaiting anything. Even repeated cancellation cannot make
+        # another caller consume these pipes or start a second live child.
+        if self._process is not None or self._spawn_task is not None:
+            process, spawn, stderr = self._process, self._spawn_task, self._stderr_task
+            self._process = self._spawn_task = self._stderr_task = None
+            self._retirement = asyncio.create_task(self._dispose(process, spawn, stderr))
+        if self._retirement is not None:
             try:
-                await asyncio.wait_for(process.wait(), timeout=5)
-            except asyncio.TimeoutError:
-                process.kill()
-                await process.wait()
-        if self._stderr_task:
-            self._stderr_task.cancel()
-            self._stderr_task = None
+                await asyncio.wait_for(asyncio.shield(self._retirement), RETIREMENT_TIMEOUT_SECONDS)
+            except (asyncio.TimeoutError, McpError):
+                # A pending/failed retirement remains a barrier for future calls.
+                # Never retry the uncertain operation or start alongside it.
+                pass
+
+    @staticmethod
+    async def _dispose(
+        process: asyncio.subprocess.Process | None,
+        spawn: asyncio.Task[asyncio.subprocess.Process] | None,
+        stderr: asyncio.Task[None] | None,
+    ) -> None:
+        try:
+            if process is None and spawn is not None:
+                try:
+                    process = await spawn
+                except Exception:
+                    return  # Spawn failed; no child exists to retire.
+            if process is not None and process.returncode is None:
+                try:
+                    process.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(process.wait(), 1.0)
+                except asyncio.TimeoutError:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        await asyncio.wait_for(process.wait(), 2.0)
+                    except asyncio.TimeoutError as exc:
+                        raise McpError("MCP child could not be reaped; transport is unavailable.") from exc
+        except OSError as exc:
+            raise McpError("MCP child retirement failed; transport is unavailable.") from exc
+        finally:
+            if process is not None and process.stdin is not None:
+                process.stdin.close()
+            if stderr is not None:
+                stderr.cancel()
+                await asyncio.gather(stderr, return_exceptions=True)
 
     async def _ensure_started(self) -> None:
+        if self._retirement is not None:
+            try:
+                await asyncio.shield(self._retirement)
+            except Exception as exc:
+                raise McpError("MCP transport is unavailable after child retirement failure.") from exc
+            self._retirement = None
         if self._process and self._process.returncode is None:
             return
+        if self._process is not None:
+            await self._retire_locked()
+            if self._retirement is not None:
+                await asyncio.shield(self._retirement)
+                self._retirement = None
         # This client is family-only. Never inherit an owner profile or financial
         # configuration from the host, even if the core also promises not to read it.
         environment = family_child_environment()
-        self._process = await asyncio.create_subprocess_exec(
+        self._spawn_task = asyncio.create_task(asyncio.create_subprocess_exec(
             *self._command,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            limit=MAX_RESPONSE_FRAME_BYTES,
             env=environment,
-        )
+        ))
+        self._process = await asyncio.shield(self._spawn_task)
+        self._spawn_task = None
         self._stderr_task = asyncio.create_task(self._drain_stderr(self._process))
-        await self._request(
+        await self._exchange(
             "initialize",
             {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
                 "clientInfo": {"name": "home-family-pwa", "version": "0.1.0"},
             },
-            already_locked=True,
+            state={"sent": False},
         )
 
     async def _drain_stderr(self, process: asyncio.subprocess.Process) -> None:
         if process.stderr is None:
             return
-        while await process.stderr.readline():
+        # Diagnostics are discarded in fixed chunks, never accumulated into an
+        # arbitrarily long line or exposed to the client/logs.
+        while await process.stderr.read(4096):
             pass
 
-    async def _request(self, method: str, params: dict[str, Any] | None = None, *, already_locked: bool = False) -> Any:
-        if not already_locked:
-            async with self._lock:
-                await self._ensure_started()
-                return await self._request(method, params, already_locked=True)
+    async def _request(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        deadline = asyncio.get_running_loop().time() + REQUEST_TIMEOUT_SECONDS
+        try:
+            await asyncio.wait_for(self._lock.acquire(), REQUEST_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError as exc:
+            raise McpError("MCP request timed out in queue; request was not sent.") from exc
+        except asyncio.CancelledError as exc:
+            raise McpCancelledError(ambiguous=False) from exc
+        state = {"sent": False}
+        try:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise McpError("MCP request timed out in queue; request was not sent.")
+            try:
+                return await asyncio.wait_for(self._start_and_exchange(method, params, state), remaining)
+            except asyncio.TimeoutError as exc:
+                await self._retire_after_failure(state)
+                raise McpError("MCP request timed out; check canonical status before any further change.", ambiguous=state["sent"]) from exc
+            except asyncio.CancelledError as exc:
+                await self._retire_after_failure(state)
+                raise McpCancelledError(ambiguous=state["sent"]) from exc
+            except _StreamError:
+                await self._retire_after_failure(state)
+                raise
+        finally:
+            self._lock.release()
+
+    async def _retire_after_failure(self, state: dict[str, bool]) -> None:
+        try:
+            await self._retire_locked()
+        except asyncio.CancelledError as exc:
+            # A second cancellation may interrupt the cleanup wait, but not the
+            # shielded retirement barrier or the possibly-sent classification.
+            raise McpCancelledError(ambiguous=state['sent']) from exc
+
+    async def _start_and_exchange(self, method: str, params: dict[str, Any] | None, state: dict[str, bool]) -> Any:
+        try:
+            await self._ensure_started()
+        except (McpError, OSError) as exc:
+            # Initialization may have been sent, but the caller's frame wasn't.
+            raise _StreamError("MCP startup is unavailable; request was not sent.") from exc
+        return await self._exchange(method, params, state=state)
+
+    async def _exchange(self, method: str, params: dict[str, Any] | None, *, state: dict[str, bool]) -> Any:
         process = self._process
         if process is None or process.stdin is None or process.stdout is None:
             raise McpError("MCP process is unavailable.")
@@ -151,25 +270,33 @@ class StdioMcpClient:
         message: dict[str, Any] = {"jsonrpc": "2.0", "id": request_id, "method": method}
         if params is not None:
             message["params"] = params
+        payload = (json.dumps(message, separators=(",", ":")) + "\n").encode("utf-8")
         try:
-            process.stdin.write((json.dumps(message, separators=(",", ":")) + "\n").encode("utf-8"))
+            state["sent"] = True  # write() can fail after partial delivery.
+            process.stdin.write(payload)
             await process.stdin.drain()
-        except (BrokenPipeError, ConnectionError) as exc:
-            raise McpError("MCP process disconnected while sending a request.", ambiguous=True) from exc
+        except OSError as exc:
+            raise _StreamError("MCP process disconnected while sending a request.", ambiguous=True) from exc
         try:
-            line = await asyncio.wait_for(process.stdout.readline(), timeout=30)
-        except asyncio.TimeoutError as exc:
-            raise McpError("MCP request timed out; outcome is unknown.", ambiguous=True) from exc
+            line = await process.stdout.readline()
+        except (ValueError, OSError) as exc:
+            raise _StreamError("MCP response stream failed; outcome is unknown.", ambiguous=True) from exc
         if not line:
-            raise McpError("MCP process disconnected; outcome is unknown.", ambiguous=True)
+            raise _StreamError("MCP process disconnected; outcome is unknown.", ambiguous=True)
+        if len(line) > MAX_RESPONSE_FRAME_BYTES or not line.endswith(b'\n'):
+            raise _StreamError("MCP response frame exceeded its limit or was incomplete; outcome is unknown.", ambiguous=True)
         try:
             response = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise McpError("MCP process returned invalid JSON; outcome is unknown.", ambiguous=True) from exc
-        if response.get("id") != request_id:
-            raise McpError("MCP process returned an unexpected response ID; outcome is unknown.", ambiguous=True)
+        except (json.JSONDecodeError, UnicodeError) as exc:
+            raise _StreamError("MCP process returned invalid JSON; outcome is unknown.", ambiguous=True) from exc
+        if not isinstance(response, dict) or response.get("jsonrpc") != "2.0" or type(response.get("id")) is not int or response["id"] != request_id or ("result" in response) == ("error" in response):
+            raise _StreamError("MCP process returned an invalid response frame; outcome is unknown.", ambiguous=True)
         if "error" in response:
-            raise McpError(str(response["error"].get("message", "MCP request failed.")))
+            if not isinstance(response["error"], dict):
+                raise _StreamError("MCP process returned an invalid error frame; outcome is unknown.", ambiguous=True)
+            # Aligned error frames do not require retiring the stream, but they
+            # cannot establish that a canonical mutation had no effect.
+            raise McpError("MCP request failed; check canonical status.", ambiguous=True)
         return response.get("result")
 
     async def ping(self) -> None:

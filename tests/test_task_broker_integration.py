@@ -41,7 +41,8 @@ class TaskBrokerIntegrationTests(unittest.TestCase):
         fixture = domain_fixtures.PreflightTests()
         fixture.setUp()
         self.peer = fixture.client
-        self.peer.list_cards.return_value = {"cards": [copy.deepcopy(self.peer.read_card_facts.return_value)]}
+        domain_fixtures.install_listing_fixture(self.peer,
+            lambda: [{**self.peer.read_card_facts.return_value, "idChecklists": []}])
         self.peer.read_columns_facts.return_value = [{
             "id": LIST, "idBoard": BOARD, "name": "Home tasks", "closed": False,
         }]
@@ -258,9 +259,9 @@ class TaskBrokerIntegrationTests(unittest.TestCase):
         cards = {}
         for index in range(count):
             card = {**copy.deepcopy(template), "id": f"card{index:08d}",
-                    "name": f"Current task {index}", "idLabels": list(labels)}
+                    "name": f"Current task {index}", "idLabels": list(labels), "idChecklists": []}
             cards[card["id"]] = card
-        self.peer.list_cards.side_effect = lambda: {"cards": [{"id": key} for key in cards]}
+        domain_fixtures.install_listing_fixture(self.peer, lambda: list(cards.values()))
         self.peer.read_card_facts.side_effect = lambda identifier: copy.deepcopy(cards[identifier])
         return cards
 
@@ -295,11 +296,11 @@ class TaskBrokerIntegrationTests(unittest.TestCase):
                 cached = self.broker._pages[first["next_cursor"]]
                 self.assertEqual(cached[3], (last["id"],))
                 self.assertNotIn("OLD_PRIVATE_CURSOR_TEXT", repr(cached))
-                before = self.peer.read_card_facts.call_count
+                before = self.peer.read_listing_facts.call_count
                 change(last)
                 last["name"] = "NEW_PRIVATE_CURSOR_TEXT"
                 second, wire = self._continuation(first["next_cursor"], as_tool=as_tool, label=label)
-                self.assertGreater(self.peer.read_card_facts.call_count, before)
+                self.assertGreater(self.peer.read_listing_facts.call_count, before)
                 self.assertEqual(second["items"], [])
                 self.assertIsNone(second["next_cursor"])
                 self.assertNotIn("PRIVATE_CURSOR_TEXT", json.dumps(wire))
@@ -369,10 +370,10 @@ class TaskBrokerIntegrationTests(unittest.TestCase):
     def test_cursor_denies_other_context_before_provider_and_can_still_be_used_by_owner(self):
         self._inventory(["sharedlabel01", "personlabel01"])
         first = self.rpc("home/tasks/list", {"connector": "trello"}, self.beta)["result"]
-        before = self.peer.read_card_facts.call_count
+        before = self.peer.read_listing_facts.call_count
         forged = self.rpc("home/tasks/list", {"connector": "trello", "cursor": first["next_cursor"]})
         self.assertIn("error", forged)
-        self.assertEqual(self.peer.read_card_facts.call_count, before)
+        self.assertEqual(self.peer.read_listing_facts.call_count, before)
         second, _ = self._continuation(first["next_cursor"])
         self.assertEqual(len(second["items"]), 1)
 
@@ -398,7 +399,6 @@ class TaskBrokerIntegrationTests(unittest.TestCase):
                 "name": payload["name"], "desc": payload["desc"], "due": None,
                 "idLabels": payload["idLabels"], "idMembers": [], "dueComplete": False,
             }
-            self.peer.list_cards.return_value = {"cards": [copy.deepcopy(self.peer.read_card_facts.return_value)]}
             return {"id": "newcard12345"}
         self.peer._request.side_effect = mutate
         self.assertFalse(self.dispatch(tool, intent, proof)["isError"])
@@ -422,6 +422,8 @@ class TaskBrokerIntegrationTests(unittest.TestCase):
             "checkItems": [{"id": "checkitem123", "idChecklist": "checklist123", "idMember": None,
                             "name": "Do the task", "state": "incomplete", "privateExtra": "DO_NOT_PROJECT"}],
         }]
+        domain_fixtures.install_listing_fixture(self.peer,
+            lambda: [{**self.peer.read_card_facts.return_value, "idChecklists": ["checklist123"]}])
         result = self.rpc("home/tasks/list", {"connector": "trello"})["result"]
         item = result["items"][0]
         self.assertEqual(item["checklists"][0]["items"][0], {
@@ -436,6 +438,10 @@ class TaskBrokerIntegrationTests(unittest.TestCase):
         })["result"]
         self.assertEqual(len(options["assignees"]), 2)
         self.assertIn("trello_update_home_card", [operation["tool_name"] for operation in options["operations"]])
+        operations = {operation["tool_name"]: operation for operation in options["operations"]}
+        self.assertEqual(operations["trello_update_home_card"]["label"], "Edit")
+        self.assertEqual(operations["trello_complete_home_card"]["label"], "Complete")
+        self.assertFalse(operations["trello_update_home_card"]["input_schema"]["additionalProperties"])
         self.assertNotIn(str(ALPHA), json.dumps(options))
 
     def test_hidden_options_cannot_be_called_as_model_tool(self):

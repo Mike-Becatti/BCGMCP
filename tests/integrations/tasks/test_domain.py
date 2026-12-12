@@ -9,6 +9,7 @@ from uuid import UUID
 from home_mcp_server.integrations.tasks.domain import (
     TaskDomainAdapter, TaskDomainError, classify_trello_card, get_intent_schema,
 )
+from home_mcp_server.trello import TrelloListingFacts, TrelloListingMetadata
 from tests.security.helpers import make_context
 
 
@@ -19,6 +20,25 @@ BETA = UUID("00000000-0000-4000-8000-000000000002")
 def fixture_digest(value):
     # An injected synthetic digest; production uses Identity's canonical function.
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def install_listing_fixture(peer, full_card_inventory):
+    """TEST ONLY. Callback returns full raw cards, including explicit idChecklists.
+
+    No ownership inference: current metadata is supplied by existing mock peers.
+    Mutation read_card_facts and all write/final-gate peers remain independent.
+    """
+    def listing(*, expected_board_id):
+        return TrelloListingFacts("SyntheticBoard", peer.read_board_facts(), tuple(full_card_inventory()))
+
+    def metadata(listing):
+        inventory = peer.read_directory_facts()
+        return TrelloListingMetadata(inventory["board_id"],
+            tuple(peer.read_label_facts(identifier) for identifier in inventory["label_ids"]),
+            tuple(inventory["member_ids"]), tuple(peer.read_columns_facts()))
+
+    peer.read_listing_facts.side_effect = listing
+    peer.read_listing_metadata_facts.side_effect = metadata
 
 
 @dataclass(frozen=True)
@@ -103,6 +123,9 @@ class PreflightTests(unittest.TestCase):
         self.client.read_card_checklists_facts.return_value = []
         self.client.read_label_facts.side_effect = lambda identifier: {
             "id": identifier, "idBoard": "board12345678", "name": "PersonAlpha" if identifier == "personlabel01" else "PersonBeta"}
+        self.client.read_columns_facts.return_value = [self.client.read_list_facts.return_value]
+        install_listing_fixture(self.client,
+            lambda: [{**self.client.read_card_facts.return_value, "idChecklists": []}])
         self.adapter = TaskDomainAdapter(
             todoist=None, trello=self.client, directory=Directory(), canonical_digest=fixture_digest,
             context=make_context(principal_id=ALPHA),
@@ -323,10 +346,10 @@ class PreflightTests(unittest.TestCase):
         self.client._request.assert_called_once()
 
     def test_list_candidates_have_private_cursor_and_unknown_cards_hidden(self):
-        self.client.list_cards.return_value = {"cards": [{"id": "card12345678"}, {"id": "unknowncard1"}]}
         actual = self.client.read_card_facts.return_value
-        self.client.read_card_facts.side_effect = lambda identifier: dict(actual) if identifier == "card12345678" else {
-            **actual, "id": identifier, "idLabels": []}
+        install_listing_fixture(self.client, lambda: [
+            {**actual, "idChecklists": []},
+            {**actual, "id": "unknowncard1", "idLabels": [], "idChecklists": []}])
         page = self.adapter.list_targets()
         self.assertEqual(len(page.candidates), 1)
         self.assertIsNone(page.next_cursor)

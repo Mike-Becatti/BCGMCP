@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import asyncio
 import json
 import re
 from typing import Any
@@ -105,6 +106,19 @@ class TaskActions:
         return {**status, 'local_state': self._owned(actor, proposal_id)['local_state'] if status.get('state') != local['local_state'] else local['local_state']}
 
     async def confirm(self, actor: Actor, proposal_id: str, binding_sha256: str) -> dict[str, Any]:
+        try:
+            return await self._confirm(actor, proposal_id, binding_sha256)
+        except asyncio.CancelledError:
+            # Confirmation/dispatch may already have happened. This is only a
+            # local duplicate guard; status later reconciles canonical truth.
+            try:
+                with self.database.connect() as db:
+                    db.execute("UPDATE task_action_ui SET local_state='ambiguous_after_dispatch',updated_at=? WHERE proposal_id=? AND principal_id=? AND local_state='submitted'", (utc_now(), proposal_id, actor.subject_id))
+            except Exception:
+                pass  # Durable submitted state still blocks duplicate dispatch.
+            raise
+
+    async def _confirm(self, actor: Actor, proposal_id: str, binding_sha256: str) -> dict[str, Any]:
         local = self._owned(actor, proposal_id)
         saved = validate_preview(json.loads(local['preview_json']))
         if hashlib.sha256(local['intent_json'].encode()).hexdigest() != saved['arguments_sha256']:

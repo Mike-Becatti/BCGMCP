@@ -156,6 +156,49 @@ class ReadThenFinishModel:
 
 
 @pytest.mark.asyncio
+async def test_cancelled_model_summary_preserves_success_and_duplicate_guard(tmp_path):
+    database = Database(tmp_path / 'app.sqlite3')
+    mcp = FakeMcp()
+    security = make_security(tmp_path, [{'name': 'todoist_create_daily_routine', 'action': 'create'}])
+    reached = asyncio.Event()
+    class SummaryWaitModel(WriteThenFinishModel):
+        async def respond(self, **kwargs):
+            if self.calls:
+                reached.set()
+                await asyncio.Event().wait()
+            return await super().respond(**kwargs)
+    model = SummaryWaitModel()
+    service = ChatService(database=database, mcp=mcp, model=model, security=security)
+    proposed = await service.send(actor(), None, 'Create a public fixture routine')
+    action_id = proposed.pending_action['id']
+    task = asyncio.create_task(service.confirm(actor(), action_id))
+    await asyncio.wait_for(reached.wait(), 2)
+    assert database.pending_action(action_id, actor().subject_id).status == 'executed'
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError): await task
+    assert database.pending_action(action_id, actor().subject_id).status == 'executed'
+    with pytest.raises(ActionConflict): await service.confirm(actor(), action_id)
+    assert len(mcp.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_dispatch_retains_ambiguity_and_duplicate_guard(tmp_path):
+    database = Database(tmp_path / 'app.sqlite3')
+    mcp = BlockingMcp()
+    security = make_security(tmp_path, [{'name': 'todoist_create_daily_routine', 'action': 'create'}])
+    service = ChatService(database=database, mcp=mcp, model=WriteThenFinishModel(), security=security)
+    proposed = await service.send(actor(), None, 'Create a public fixture routine')
+    action_id = proposed.pending_action['id']
+    task = asyncio.create_task(service.confirm(actor(), action_id))
+    await asyncio.wait_for(mcp.started.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError): await task
+    assert database.pending_action(action_id, actor().subject_id).status == 'ambiguous'
+    with pytest.raises(ActionConflict): await service.confirm(actor(), action_id)
+    assert len(mcp.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_read_executes_without_confirmation(tmp_path):
     database = Database(tmp_path / "app.sqlite3")
     mcp = FakeMcp()

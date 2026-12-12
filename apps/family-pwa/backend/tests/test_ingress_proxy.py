@@ -7,7 +7,16 @@ from family_pwa.ingress_proxy import (
     IngressProxyServer,
     ProxyConfig,
     _decode_rfc2047,
+    _upstream_timeout,
 )
+
+
+def test_task_routes_allow_bounded_rpc_retirement_without_changing_model_or_auth_budget():
+    from family_pwa.mcp import REQUEST_TIMEOUT_SECONDS, RETIREMENT_TIMEOUT_SECONDS
+    for path in ('/api/tasks', '/api/tasks/catalog', '/api/tasks/options', '/api/task-proposals', '/api/task-proposals/public-id/confirm', '/api/task-proposals/public-id/status', '/api/actions/public-id/confirm'):
+        assert REQUEST_TIMEOUT_SECONDS + RETIREMENT_TIMEOUT_SECONDS < _upstream_timeout(path) == 40
+    for path in ('/', '/health', '/api/chat', '/api/auth/request-code', '/api/auth/verify-code', '/api/tasks-forged', '/api/actions/public-id/reject'):
+        assert _upstream_timeout(path) == 20
 
 
 class FakeSigner:

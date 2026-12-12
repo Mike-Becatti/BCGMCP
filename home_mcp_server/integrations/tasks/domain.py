@@ -242,8 +242,7 @@ class TaskDomainAdapter:
         if label is not None and (provider != "trello" or label not in self.directory.category_by_label_id):
             raise TaskDomainError("tasks.unknown_category")
         if provider == "trello" and self.trello is not None:
-            values = self.trello.list_cards()["cards"]
-            tool = "trello_list_home_cards"
+            return self._list_trello_targets(offset, label)
         elif provider == "todoist" and self.todoist is not None:
             values = self.todoist.list_tasks()["tasks"]
             tool = "todoist_list_daily_routines"
@@ -267,6 +266,126 @@ class TaskDomainAdapter:
                 continue
             candidates.append(facts)
         return TaskTargetPage(tuple(candidates), str(offset + 100) if offset + 100 < len(values) else None)
+
+    def _list_trello_targets(self, offset, label):
+        # Local variables only: these VIEW snapshots cannot reach write resolution.
+        listing = self.trello.read_listing_facts(expected_board_id=self.directory.collection_id)
+        board, cards = _plain(listing.board), _plain(listing.cards)
+        if board.get("id") != self.directory.collection_id or board.get("closed") is not False:
+            raise TaskDomainError("tasks.board_mismatch")
+        seen = set()
+        for card in cards:
+            if not isinstance(card, dict):
+                raise TaskDomainError("tasks.card_mismatch")
+            identifier = _identifier(card.get("id"))
+            if identifier in seen:
+                raise TaskDomainError("tasks.duplicate_ids")
+            seen.add(identifier)
+            if card.get("idBoard") != self.directory.collection_id or card.get("closed") is not False:
+                raise TaskDomainError("tasks.card_mismatch")
+            _identifier(card.get("idList"))
+            for identifier in _ids(card.get("idChecklists")):
+                _identifier(identifier)
+            if card.get("checklists", []) != []:
+                raise TaskDomainError("tasks.unexpected_listing_children")
+        next_cursor = str(offset + 100) if offset + 100 < len(cards) else None
+        selected = []
+        for card in cards[offset:offset + 100]:
+            classification = classify_trello_card(card,
+                person_by_label_id=self.directory.person_by_label_id,
+                person_by_member_id=self.directory.person_by_member_id,
+                visibility_by_label_id=self.directory.visibility_by_label_id,
+                category_by_label_id=self.directory.category_by_label_id)
+            if classification is None or (label is not None and label not in card["idLabels"]):
+                continue
+            if (not isinstance(card.get("name"), str) or not isinstance(card.get("desc"), str)
+                    or type(card.get("dueComplete")) is not bool
+                    or "due" not in card or (card["due"] is not None and not isinstance(card["due"], str))):
+                raise TaskDomainError("tasks.invalid_listing_card")
+            selected.append((card, classification))
+        if not selected:
+            return TaskTargetPage((), next_cursor)
+
+        metadata = self.trello.read_listing_metadata_facts(listing)
+        if metadata.board_id != self.directory.collection_id:
+            raise TaskDomainError("tasks.inventory_mismatch")
+        labels, columns = {}, {}
+        for value in _plain(metadata.labels):
+            identifier = _identifier(value.get("id"))
+            if (identifier in labels or value.get("idBoard") != self.directory.collection_id
+                    or not isinstance(value.get("name"), str)):
+                raise TaskDomainError("tasks.label_mismatch")
+            labels[identifier] = value
+        member_ids = _ids(list(metadata.member_ids))
+        for identifier in member_ids:
+            _identifier(identifier)
+        inventory = {"board_id": metadata.board_id, "label_ids": sorted(labels), "member_ids": list(member_ids)}
+        self._validate_inventory(inventory)
+        for value in _plain(metadata.columns):
+            identifier = _identifier(value.get("id"))
+            if identifier in columns:
+                raise TaskDomainError("tasks.duplicate_ids")
+            self._check_list(value, identifier)
+            columns[identifier] = value
+        candidates = []
+        for card, classification in selected:
+            card_id, source = card["id"], card["idList"]
+            if source not in columns:
+                raise TaskDomainError("tasks.list_mismatch")
+            person_labels = ()
+            if classification.owner_principal_id is not None:
+                identifier = self._option_for_owner(classification.owner_principal_id)
+                if not labels[identifier]["name"].strip():
+                    raise TaskDomainError("tasks.label_mismatch")
+                person_labels = (ProviderLabelFacts(identifier, labels[identifier]["name"]),)
+            try:
+                checklists = self._listing_checklists(card, classification)
+            except TaskDomainError as exc:
+                if str(exc) == "tasks.item_assignment_divergence":
+                    continue
+                raise
+            primary = self._resource("trello", card_id, classification)
+            candidates.append(self._facts(primary, [(self.directory.collection_id, source), (source, card_id)],
+                {"card": card, "source_list": columns[source], "inventory": inventory, "checklists": checklists},
+                source=source, labels=person_labels))
+        return TaskTargetPage(tuple(candidates), next_cursor)
+
+    def _listing_checklists(self, card, classification):
+        expected = set(_ids(card["idChecklists"]))
+        # Only a validated explicit empty array authorizes the zero-child shortcut.
+        if not expected:
+            return []
+        checklists = self.trello.read_card_checklists_facts(card["id"])
+        if not isinstance(checklists, list):
+            raise TaskDomainError("tasks.checklist_parent_mismatch")
+        seen_checklists, seen_items = set(), set()
+        for checklist in checklists:
+            if not isinstance(checklist, Mapping):
+                raise TaskDomainError("tasks.checklist_parent_mismatch")
+            identifier = _identifier(checklist.get("id"))
+            if (identifier in seen_checklists or checklist.get("idCard") != card["id"]
+                    or checklist.get("idBoard") != self.directory.collection_id
+                    or not isinstance(checklist.get("name"), str)
+                    or not isinstance(checklist.get("checkItems"), list)):
+                raise TaskDomainError("tasks.checklist_parent_mismatch")
+            seen_checklists.add(identifier)
+            for item in checklist["checkItems"]:
+                if not isinstance(item, Mapping):
+                    raise TaskDomainError("tasks.item_parent_mismatch")
+                item_id = _identifier(item.get("id"))
+                if item_id in seen_items or item.get("idChecklist") != identifier:
+                    raise TaskDomainError("tasks.item_parent_mismatch")
+                if not isinstance(item.get("name"), str) or item.get("state") not in ("complete", "incomplete"):
+                    raise TaskDomainError("tasks.invalid_listing_item")
+                seen_items.add(item_id)
+                assigned = item.get("idMember")
+                if assigned is not None and (not isinstance(assigned, str) or assigned not in self.directory.person_by_member_id
+                        or self.directory.person_by_member_id[assigned] is None
+                        or self.directory.person_by_member_id[assigned] != classification.owner_principal_id):
+                    raise TaskDomainError("tasks.item_assignment_divergence")
+        if seen_checklists != expected:
+            raise TaskDomainError("tasks.checklist_parent_mismatch")
+        return checklists
 
     def project_authorized(self, facts: TaskTargetFacts) -> Mapping[str, Any]:
         """Post-parent-authorization display; nested ancestry is prevalidated."""

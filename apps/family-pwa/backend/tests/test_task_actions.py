@@ -145,6 +145,35 @@ async def test_post_dispatch_status_failure_restart_cannot_duplicate(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('phase', ['confirmation', 'after_write'])
+async def test_cancelled_confirmation_blocks_duplicate_and_status_recovers_truth(tmp_path, phase):
+    database, peer, service = setup(tmp_path)
+    preview = await service.propose(actor(), 'todoist_update_daily_routine', {})
+    reached, release = asyncio.Event(), asyncio.Event()
+    original = peer.confirm_prepared if phase == 'confirmation' else peer.status_prepared
+    async def blocked(*args):
+        result = await original(*args)
+        reached.set()
+        await release.wait()
+        return result
+    if phase == 'confirmation': peer.confirm_prepared = blocked
+    else: peer.status_prepared = blocked
+    task = asyncio.create_task(service.confirm(actor(), preview['proposal_id'], preview['binding_sha256']))
+    await asyncio.wait_for(reached.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError): await task
+    assert service._owned(actor(), preview['proposal_id'])['local_state'] == 'ambiguous_after_dispatch'
+    with pytest.raises(ActionConflict): await service.confirm(actor(), preview['proposal_id'], preview['binding_sha256'])
+    if phase == 'after_write':
+        peer.status_prepared = original
+        assert (await service.status(actor(), preview['proposal_id']))['local_state'] == 'succeeded'
+        assert len(peer.calls) == 1
+    else:
+        assert peer.states[preview['proposal_id']] == 'confirmed'
+        assert peer.calls == []
+
+
+@pytest.mark.asyncio
 async def test_post_effect_local_database_failure_reconciles_without_reexecution(tmp_path, monkeypatch):
     database, peer, service = setup(tmp_path)
     preview = await service.propose(actor(), 'todoist_update_daily_routine', {})
@@ -211,7 +240,8 @@ def test_legacy_preview_shape_denied_and_schema2_history_migrates(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_chat_flagged_mutation_uses_prepared_review_and_explicit_binding(tmp_path):
+@pytest.mark.parametrize('cancel_status', [False, True])
+async def test_chat_flagged_mutation_uses_prepared_review_and_explicit_binding(tmp_path, cancel_status):
     database, peer, tasks = setup(tmp_path)
     tool = {'name': 'todoist_update_daily_routine', 'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False}}
     async def list_tools(envelope): return [tool]
@@ -219,15 +249,41 @@ async def test_chat_flagged_mutation_uses_prepared_review_and_explicit_binding(t
     peer.secure_catalog = lambda _actor, _tools: [SecuredTool(tool, 'update', SimpleNamespace(requires_prepared_mutation=True))]
     def static_forbidden(*args, **kwargs): raise AssertionError('Prepared tools must never use the static authority path')
     peer.authorize_tool = peer.propose_action = static_forbidden
-    service = ChatService(database=database, mcp=peer, model=RequestedToolModel(tool['name']), security=peer)
+    class OneCallModel(RequestedToolModel):
+        calls = 0
+        async def respond(self, **kwargs):
+            self.calls += 1
+            assert self.calls == 1, 'Prepared confirmation must not continue a model turn'
+            return await super().respond(**kwargs)
+    model = OneCallModel(tool['name'])
+    service = ChatService(database=database, mcp=peer, model=model, security=peer)
     proposed = await service.send(actor(), None, 'Change the synthetic task')
     assert proposed.pending_action['canonical_preview']['changes']['Target'] == 'Public fixture task'
     with pytest.raises(ActionConflict): await service.confirm(actor(), proposed.pending_action['id'])
     assert peer.calls == []
-    result = await service.confirm(actor(), proposed.pending_action['id'], proposed.pending_action['binding_sha256'])
-    assert result.message == 'The confirmed change succeeded.'
-    assert database.pending_action(proposed.pending_action['id'], actor().subject_id).status == 'executed'
+    if cancel_status:
+        reached = asyncio.Event()
+        original = peer.status_prepared
+        async def blocked_status(*args):
+            status = await original(*args)
+            reached.set()
+            await asyncio.Event().wait()
+            return status
+        peer.status_prepared = blocked_status
+        task = asyncio.create_task(service.confirm(actor(), proposed.pending_action['id'], proposed.pending_action['binding_sha256']))
+        await asyncio.wait_for(reached.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError): await task
+        assert database.pending_action(proposed.pending_action['id'], actor().subject_id).status == 'ambiguous'
+        with pytest.raises(ActionConflict): await service.confirm(actor(), proposed.pending_action['id'], proposed.pending_action['binding_sha256'])
+        peer.status_prepared = original
+        assert (await tasks.status(actor(), proposed.pending_action['id']))['local_state'] == 'succeeded'
+    else:
+        result = await service.confirm(actor(), proposed.pending_action['id'], proposed.pending_action['binding_sha256'])
+        assert result.message == 'The confirmed change succeeded.'
+        assert database.pending_action(proposed.pending_action['id'], actor().subject_id).status == 'executed'
     assert len(peer.calls) == 1
+    assert model.calls == 1
 
 
 def test_trello_file_credentials_stay_server_side_and_mail_inputs_are_absent(tmp_path):

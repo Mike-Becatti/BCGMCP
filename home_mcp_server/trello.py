@@ -4,7 +4,8 @@ import json
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -149,6 +150,38 @@ class TrelloError(Exception):
     pass
 
 
+def _freeze_listing(value):
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: _freeze_listing(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_listing(item) for item in value)
+    return value
+
+
+@dataclass(frozen=True)
+class TrelloListingFacts:
+    """One list invocation's provider snapshot, never write authority or a cache."""
+    board_short_link: str
+    board: Mapping[str, Any] = field(repr=False)
+    cards: tuple[Mapping[str, Any], ...] = field(repr=False)
+
+    def __post_init__(self):
+        object.__setattr__(self, "board", _freeze_listing(self.board))
+        object.__setattr__(self, "cards", _freeze_listing(self.cards))
+
+
+@dataclass(frozen=True)
+class TrelloListingMetadata:
+    board_id: str
+    labels: tuple[Mapping[str, Any], ...] = field(repr=False)
+    member_ids: tuple[str, ...] = field(repr=False)
+    columns: tuple[Mapping[str, Any], ...] = field(repr=False)
+
+    def __post_init__(self):
+        for name in ("labels", "member_ids", "columns"):
+            object.__setattr__(self, name, _freeze_listing(getattr(self, name)))
+
+
 @dataclass(frozen=True)
 class TrelloSettings:
     api_key: str = field(repr=False)
@@ -203,6 +236,39 @@ class TrelloReadClient:
 
     def read_board_facts(self) -> dict[str, Any]:
         return self._facts_get(f"/boards/{self._settings.board_short_link}", "id,closed")
+
+    def read_listing_facts(self, *, expected_board_id: str) -> TrelloListingFacts:
+        _trello_id(expected_board_id, "board_id")
+        board = self.read_board_facts()
+        if board.get("id") != expected_board_id or board.get("closed") is not False:
+            raise TrelloError("trello.listing_board_mismatch")
+        # The endpoint comes from the locked alias's verified response, never intent.
+        board_id = _trello_id(board["id"], "board_id")
+        cards = self._get(f"/boards/{board_id}/cards/open", {
+            "fields": "id,idBoard,idList,idLabels,idMembers,idChecklists,name,desc,due,dueComplete,closed",
+        })
+        if not isinstance(cards, list) or any(not isinstance(card, dict) for card in cards):
+            raise TrelloError("trello.invalid_listing_cards")
+        return TrelloListingFacts(self._settings.board_short_link, board, tuple(cards))
+
+    def read_listing_metadata_facts(self, listing: TrelloListingFacts) -> TrelloListingMetadata:
+        if (not isinstance(listing, TrelloListingFacts)
+                or listing.board_short_link != self._settings.board_short_link
+                or listing.board.get("closed") is not False):
+            raise TrelloError("trello.invalid_listing_scope")
+        board_id = _trello_id(_required_string(listing.board, "id"), "board_id")
+        labels = self._get(f"/boards/{board_id}/labels", {"fields": "id,idBoard,name", "limit": "1000"})
+        members = self._get(f"/boards/{board_id}/members", {"fields": "id"})
+        columns = self._get(f"/boards/{board_id}/lists", {"filter": "open", "fields": "id,idBoard,name,closed"})
+        if (not isinstance(labels, list) or len(labels) >= 1000
+                or not isinstance(members, list) or not isinstance(columns, list)
+                or any(not isinstance(value, dict) for value in labels + members + columns)):
+            raise TrelloError("trello.invalid_listing_metadata")
+        try:
+            member_ids = tuple(_trello_id(_required_string(value, "id"), "member_id") for value in members)
+        except (TypeError, ValueError):
+            raise TrelloError("trello.invalid_listing_metadata") from None
+        return TrelloListingMetadata(board_id, tuple(labels), member_ids, tuple(columns))
 
     def read_card_facts(self, card_id: str) -> dict[str, Any]:
         _trello_id(card_id, "card_id")

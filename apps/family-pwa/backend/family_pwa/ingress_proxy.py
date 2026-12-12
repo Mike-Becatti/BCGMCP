@@ -7,6 +7,7 @@ from email.header import decode_header
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
+import re
 from pathlib import Path
 import socket
 from types import SimpleNamespace
@@ -41,6 +42,15 @@ FIXED_HOP_HEADERS = frozenset(
 )
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+
+
+def _upstream_timeout(path: str) -> float:
+    # Direct task handlers have at most one bounded MCP RPC. Prepared chat
+    # confirmation also has no model continuation. Legacy confirmation may
+    # include a model wait; this is not a promise to cover that entire turn.
+    if path in {'/api/tasks', '/api/task-proposals'} or path.startswith(('/api/tasks/', '/api/task-proposals/')) or re.fullmatch(r'/api/actions/[^/]+/confirm', path):
+        return 40.0
+    return 20.0
 
 
 @dataclass(frozen=True)
@@ -137,7 +147,7 @@ class IngressProxyHandler(BaseHTTPRequestHandler):
             upstream = http.client.HTTPConnection(
                 config.upstream_host,
                 config.upstream_port,
-                timeout=20,
+                timeout=_upstream_timeout(binding.path),
             )
             upstream.putrequest(
                 self.command,

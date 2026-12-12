@@ -128,6 +128,19 @@ class ChatService:
         return await self._run_loop(actor, conversation_id, input_items, tools, catalog)
 
     async def confirm(self, actor: Actor, action_id: str, binding_sha256: str | None = None) -> ChatResult:
+        try:
+            return await self._confirm(actor, action_id, binding_sha256)
+        except asyncio.CancelledError:
+            try:
+                # The conditional submitted-only update cannot overwrite an
+                # executed result if cancellation occurs in a later model wait.
+                if self._database.pending_action(action_id, actor.subject_id).status == 'submitted':
+                    self._database.finish_submission(action_id, 'ambiguous', {'reason': 'confirmation_cancelled'})
+            except Exception:
+                pass
+            raise
+
+    async def _confirm(self, actor: Actor, action_id: str, binding_sha256: str | None = None) -> ChatResult:
         action = self._database.pending_action(action_id, actor.subject_id)
         self._validate_pending(actor, action)
         if action.continuation.get('prepared') is True:

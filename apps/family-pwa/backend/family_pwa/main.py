@@ -302,8 +302,15 @@ def create_app(
     async def task_catalog(actor: Actor = Depends(current_actor)) -> dict[str, Any]:
         task_service()
         tools = security.secure_catalog(actor, await mcp.list_tools(actor.context_envelope))
+        def operation_label(tool: dict[str, Any]) -> str:
+            title = tool.get('title')
+            if isinstance(title, str):
+                title = title.strip()
+                if 0 < len(title) <= 80 and all(ord(character) >= 32 for character in title):
+                    return title
+            return 'Task action'
         return {'operations': [
-            {'tool_name': item.name, 'label': str(item.tool.get('description', item.name))}
+            {'tool_name': item.name, 'label': operation_label(item.tool)}
             for item in tools
             if not item.read_only and getattr(item.descriptor, 'requires_prepared_mutation', False)
             and settings.tool_access == 'canonical'
