@@ -13,9 +13,11 @@ from .models import (
     RequestContext,
     ResourceRef,
     ToolSecurityDescriptor,
+    SharingScope,
 )
 from .policy import DescriptorRegistry, OwnershipScope, PolicyRule, PolicySnapshot, RuleEffect
 from .person_labels import PersonLabelDirectory
+from .connector_directory import ConnectorDirectoryRegistry, parse_connector_directories
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +41,7 @@ class SecurityFactoryConfig:
     members: tuple[MemberConfig, ...]
     descriptors: DescriptorRegistry
     person_labels: PersonLabelDirectory = field(default_factory=PersonLabelDirectory)
+    connector_directories: ConnectorDirectoryRegistry = field(default_factory=ConnectorDirectoryRegistry)
 
     def member_for_login(self, login: str) -> MemberConfig | None:
         normalized = login.strip().casefold()
@@ -126,6 +129,7 @@ def load_factory_config(path: Path) -> SecurityFactoryConfig:
         members,
         descriptors,
         person_labels,
+        parse_connector_directories(payload.get("connector_directories", []), configured_principals),
     )
 
 
@@ -176,6 +180,7 @@ def _parse_descriptor(household_id: UUID, value: Any) -> ToolSecurityDescriptor:
         resource = ResourceRef(
             household_id, resource_type, resource_id, sensitivity=sensitivity,
             collection_id=collection,
+            sharing_scope=SharingScope(value.get("sharing_scope", "private")),
         )
 
         def resolve_static(
@@ -190,6 +195,7 @@ def _parse_descriptor(household_id: UUID, value: Any) -> ToolSecurityDescriptor:
                     target.household_id, target.resource_type, target.resource_id,
                     owner_principal_id=context.principal_id,
                     sensitivity=target.sensitivity, collection_id=target.collection_id,
+                    sharing_scope=target.sharing_scope,
                 )
             return target
 
@@ -205,6 +211,7 @@ def _parse_descriptor(household_id: UUID, value: Any) -> ToolSecurityDescriptor:
             target_resolver=resolve_static,
             risk_class=_required_text(value, "risk_class", default="standard"),
             required_auth_freshness=(timedelta(seconds=int(freshness)) if freshness is not None else None),
+            requires_prepared_mutation=value.get("requires_prepared_mutation", False),
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError("Canonical descriptor configuration is invalid.") from exc

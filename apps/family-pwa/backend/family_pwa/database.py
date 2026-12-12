@@ -66,7 +66,7 @@ class Database:
                 }
                 if existing:
                     raise RuntimeError("Unversioned Family PWA database requires an explicit migration.")
-            elif version != 2:
+            elif version not in {2, 3}:
                 raise RuntimeError(f"Unsupported Family PWA database schema version: {version}")
             db.executescript(
                 """
@@ -106,7 +106,20 @@ class Database:
                 );
                 """
             )
-            db.execute("PRAGMA user_version=2")
+            db.execute("""CREATE TABLE IF NOT EXISTS task_action_ui (
+                proposal_id TEXT PRIMARY KEY,
+                principal_id TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                intent_json TEXT NOT NULL,
+                preview_json TEXT NOT NULL,
+                local_state TEXT NOT NULL CHECK(local_state IN (
+                    'pending','submitted','succeeded','failed_before_effect',
+                    'ambiguous_after_dispatch','cancelled','expired'
+                )),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )""")
+            db.execute("PRAGMA user_version=3")
             db.execute(
                 """UPDATE pending_actions
                    SET status='ambiguous', resolved_at=?,
@@ -114,6 +127,7 @@ class Database:
                    WHERE status='submitted'""",
                 (utc_now(), canonical_json({"reason": "interrupted_after_submission"})),
             )
+            db.execute("UPDATE task_action_ui SET local_state='ambiguous_after_dispatch',updated_at=? WHERE local_state='submitted'", (utc_now(),))
 
     def check(self) -> None:
         with self._lock, self.connect() as db:

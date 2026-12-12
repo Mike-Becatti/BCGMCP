@@ -12,6 +12,7 @@ from .models import (
 )
 from .policy import DescriptorRegistry, PolicyEngine
 from .person_labels import PersonLabelDirectory
+from .connector_directory import ConnectorDirectoryRegistry
 
 
 class PolicySecurityKernel:
@@ -23,10 +24,12 @@ class PolicySecurityKernel:
         policy: PolicyEngine,
         *,
         person_labels: PersonLabelDirectory | None = None,
+        connector_directories: ConnectorDirectoryRegistry | None = None,
     ) -> None:
         self.registry = registry
         self.policy = policy
         self.person_labels = person_labels if person_labels is not None else PersonLabelDirectory()
+        self.connector_directories = connector_directories if connector_directories is not None else ConnectorDirectoryRegistry()
 
     def authorize_tool(
         self,

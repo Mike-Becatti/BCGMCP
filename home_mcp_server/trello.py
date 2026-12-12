@@ -7,13 +7,21 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 TRELLO_API_URL = "https://api.trello.com/1"
 SHORT_LINK_PATTERN = re.compile(r"^[A-Za-z0-9]{8,32}$")
 CREDENTIAL_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 TRELLO_ID_PATTERN = re.compile(r"^[A-Za-z0-9]{8,64}$")
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, response, code, message, headers, new_url):
+        return None
+
+
+urlopen = build_opener(_NoRedirect()).open
 
 
 TRELLO_TOOLS: list[dict[str, Any]] = [
@@ -193,6 +201,70 @@ class TrelloReadClient:
     def write_enabled(self) -> bool:
         return self._settings.access == "read-write"
 
+    def read_board_facts(self) -> dict[str, Any]:
+        return self._facts_get(f"/boards/{self._settings.board_short_link}", "id,closed")
+
+    def read_card_facts(self, card_id: str) -> dict[str, Any]:
+        _trello_id(card_id, "card_id")
+        return self._facts_get(f"/cards/{card_id}", "id,idBoard,idList,idLabels,idMembers,name,desc,due,dueComplete,closed")
+
+    def read_list_facts(self, list_id: str) -> dict[str, Any]:
+        _trello_id(list_id, "list_id")
+        return self._facts_get(f"/lists/{list_id}", "id,idBoard,name,closed")
+
+    def read_label_facts(self, label_id: str) -> dict[str, Any]:
+        _trello_id(label_id, "label_id")
+        return self._facts_get(f"/labels/{label_id}", "id,idBoard,name")
+
+    def read_columns_facts(self) -> list[dict[str, Any]]:
+        board = self.read_board_facts()
+        board_id = _trello_id(_required_string(board, "id"), "board_id")
+        values = self._get(f"/boards/{board_id}/lists", {"filter": "open", "fields": "id,idBoard,name,closed"})
+        if not isinstance(values, list) or any(not isinstance(value, dict) for value in values):
+            raise TrelloError("trello.invalid_columns")
+        return values
+
+    def read_checklist_facts(self, checklist_id: str) -> dict[str, Any]:
+        _trello_id(checklist_id, "checklist_id")
+        return self._facts_get(f"/checklists/{checklist_id}", "id,idBoard,idCard,name")
+
+    def read_card_checklists_facts(self, card_id: str) -> list[dict[str, Any]]:
+        _trello_id(card_id, "card_id")
+        values = self._get(f"/cards/{card_id}/checklists", {
+            "fields": "id,idCard,idBoard,name", "checkItems": "all",
+            "checkItem_fields": "id,idChecklist,name,state,idMember,due",
+        })
+        if not isinstance(values, list) or any(not isinstance(value, dict) for value in values):
+            raise TrelloError("trello.invalid_checklist_inventory")
+        return values
+
+    def read_check_item_facts(self, card_id: str, item_id: str) -> dict[str, Any]:
+        _trello_id(card_id, "card_id")
+        _trello_id(item_id, "check_item_id")
+        return self._facts_get(f"/cards/{card_id}/checkItem/{item_id}", "id,idChecklist,name,state,idMember,due")
+
+    def read_directory_facts(self) -> dict[str, Any]:
+        board = self.read_board_facts()
+        board_id = _trello_id(_required_string(board, "id"), "board_id")
+        labels = self._get(f"/boards/{board_id}/labels", {"fields": "id", "limit": "1000"})
+        members = self._get(f"/boards/{board_id}/members", {"fields": "id"})
+        if not isinstance(labels, list) or len(labels) >= 1000 or not isinstance(members, list):
+            raise TrelloError("trello.invalid_directory_inventory")
+        try:
+            label_ids = [_trello_id(_required_string(value, "id"), "label_id") for value in labels]
+            member_ids = [_trello_id(_required_string(value, "id"), "member_id") for value in members]
+        except (ValueError, AttributeError, TypeError):
+            raise TrelloError("trello.invalid_directory_inventory") from None
+        if len(set(label_ids)) != len(label_ids) or len(set(member_ids)) != len(member_ids):
+            raise TrelloError("trello.invalid_directory_inventory")
+        return {"board_id": board_id, "label_ids": sorted(label_ids), "member_ids": sorted(member_ids)}
+
+    def _facts_get(self, path: str, fields: str) -> dict[str, Any]:
+        value = self._get(path, {"fields": fields})
+        if not isinstance(value, dict):
+            raise TrelloError("trello.invalid_target_facts")
+        return value
+
     def board_snapshot(self) -> dict[str, Any]:
         board = self._get(
             f"/boards/{self._settings.board_short_link}",
@@ -214,7 +286,7 @@ class TrelloReadClient:
         cards = self._get(
             f"/boards/{self._settings.board_short_link}/cards/open",
             {
-                "fields": "id,name,idList,idMembers,due,dueComplete,url",
+                "fields": "id,name,idBoard,idList,idLabels,idMembers,due,dueComplete,url",
                 "checklists": "all",
                 "checklist_fields": "id,name,pos",
                 "checkItem_fields": "id,name,state,pos,idMember",
@@ -351,7 +423,7 @@ class TrelloReadClient:
                 payload = json.loads(response.read().decode("utf-8"))
         except HTTPError as exc:
             raise TrelloError(f"trello.upstream_http_error status={exc.code}") from exc
-        except URLError as exc:
+        except (URLError, OSError) as exc:
             raise TrelloError("trello.upstream_unavailable") from exc
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise TrelloError("Trello returned an invalid JSON response.") from exc

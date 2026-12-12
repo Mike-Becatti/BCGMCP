@@ -74,8 +74,8 @@ def sanitize_restored_security_state(
         ).fetchone()[0]
         if main_journal.casefold() != "delete" or delivery_journal.casefold() != "delete":
             raise ValueError("Restore sanitation requires rollback-journal SQLite databases.")
-        if connection.execute("PRAGMA main.user_version").fetchone()[0] != 7:
-            raise ValueError("Canonical restore database is not at schema version 7.")
+        if connection.execute("PRAGMA main.user_version").fetchone()[0] != 8:
+            raise ValueError("Canonical restore database is not at schema version 8.")
         if connection.execute("PRAGMA delivery.user_version").fetchone()[0] != 1:
             raise ValueError("Delivery restore database is not at schema version 1.")
 
@@ -113,6 +113,16 @@ def sanitize_restored_security_state(
                 """,
                 (now_text, now_text),
             ).rowcount
+            connection.execute(
+                "UPDATE mutation_proposals SET state=CASE WHEN state='executing' "
+                "THEN 'ambiguous_after_dispatch' ELSE 'failed_before_effect' END, "
+                "updated_at=?,record_version=record_version+1 "
+                "WHERE state IN ('proposed','confirmed','claimed','executing')",
+                (now_text,),
+            )
+            connection.execute(
+                "UPDATE prepared_mutation_plans SET ciphertext=NULL,receipt_nonce=NULL,receipt_ciphertext=NULL"
+            )
             connection.execute(
                 """
                 INSERT INTO restore_sanitizations(

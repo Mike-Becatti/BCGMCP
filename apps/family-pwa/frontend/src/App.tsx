@@ -1,4 +1,5 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
+import Tasks, { HumanReview, Review } from './Tasks';
 
 type Identity = {
   login: string;
@@ -16,8 +17,10 @@ type ChatMessage = {
 type PendingAction = {
   id: string;
   tool_name: string;
-  arguments: Record<string, unknown>;
+  arguments?: Record<string, unknown>;
   expires_at: string;
+  canonical_preview?: HumanReview;
+  binding_sha256?: string;
 };
 
 type ChatResponse = {
@@ -73,6 +76,7 @@ export default function App() {
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [screen, setScreen] = useState<'chat' | 'todoist' | 'trello'>('chat');
   const bottom = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -123,7 +127,7 @@ export default function App() {
       const result = await api<ChatResponse>(`/api/actions/${pending.id}/${action}`, {
         method: "POST",
         headers: requestHeaders(true),
-        body: "{}"
+        body: JSON.stringify(action === 'confirm' && pending.binding_sha256 ? { binding_sha256: pending.binding_sha256 } : {})
       });
       setPending(null);
       setMessages((current) => [
@@ -261,6 +265,10 @@ export default function App() {
         </button>
       </header>
 
+      <nav className="home-tabs" aria-label="Home sections">{([['chat', 'Chat'], ['todoist', 'My routines'], ['trello', 'Home board']] as const).map(([id, label]) => <button key={id} aria-current={screen === id ? 'page' : undefined} disabled={busy || Boolean(pending)} onClick={() => setScreen(id)}>{label}</button>)}</nav>
+
+      {screen !== 'chat' ? <Tasks key={screen} connector={screen} api={api} headers={requestHeaders} /> : <>
+
       <section className="conversation" aria-live="polite">
         {messages.length === 0 && !error && (
           <div className="welcome">
@@ -288,7 +296,7 @@ export default function App() {
               <span>Confirmation required</span>
               <small>{pending.tool_name}</small>
             </div>
-            <pre>{JSON.stringify(pending.arguments, null, 2)}</pre>
+            {pending.canonical_preview ? <Review review={pending.canonical_preview} /> : <pre>{JSON.stringify(pending.arguments, null, 2)}</pre>}
             <p>This exact action will run once. It expires at {new Date(pending.expires_at).toLocaleTimeString()}.</p>
             <div className="confirmation-actions">
               <button className="secondary" disabled={busy} onClick={() => resolve("reject")}>Cancel</button>
@@ -321,6 +329,7 @@ export default function App() {
         />
         <button className="send" disabled={busy || Boolean(pending) || !draft.trim()} aria-label="Send message">↑</button>
       </form>
+      </>}
       <footer>Private · Available only on your family tailnet</footer>
     </main>
   );

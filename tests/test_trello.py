@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 from io import BytesIO
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
@@ -206,6 +208,59 @@ class TrelloReadClientTests(unittest.TestCase):
             "home_mcp_server.trello.urlopen",
             side_effect=URLError("https://private.invalid/?token=syntheticToken Private Person"),
         ):
+            result = call_trello_tool(self.client, "trello_get_home_board_snapshot", {})
+        self.assertEqual(result["content"][0]["text"], "trello.upstream_unavailable")
+
+    def test_target_fact_paths_validate_ids_before_network(self):
+        with patch("home_mcp_server.trello.urlopen") as network:
+            for read in (self.client.read_card_facts, self.client.read_list_facts,
+                         self.client.read_checklist_facts, self.client.read_label_facts):
+                with self.subTest(read=read.__name__):
+                    with self.assertRaises(ValueError):
+                        read("../outside")
+        network.assert_not_called()
+
+    def test_directory_inventory_uses_locked_board_and_only_ids(self):
+        payloads = [
+            {"id": "board12345678", "closed": False},
+            [{"id": "label123456"}], [{"id": "member123456"}],
+        ]
+        requests = []
+        def fake_urlopen(request, timeout):
+            requests.append(request)
+            return FakeResponse(payloads[len(requests) - 1])
+        with patch("home_mcp_server.trello.urlopen", side_effect=fake_urlopen):
+            inventory = self.client.read_directory_facts()
+        self.assertEqual(inventory, {"board_id": "board12345678", "label_ids": ["label123456"], "member_ids": ["member123456"]})
+        self.assertTrue(all(request.method == "GET" for request in requests))
+        self.assertIn("/boards/board12345678/labels", requests[1].full_url)
+        self.assertIn("/boards/board12345678/members", requests[2].full_url)
+
+    def test_redirect_is_not_followed_and_credentials_stay_at_initial_endpoint(self):
+        requests = []
+        class RedirectHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                self.send_response(302)
+                self.send_header("Location", "/forbidden?token=synthetic-secret")
+                self.end_headers()
+            def log_message(self, format, *args):
+                pass
+        server = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with patch("home_mcp_server.trello.TRELLO_API_URL", f"http://127.0.0.1:{server.server_port}"):
+                result = call_trello_tool(self.client, "trello_get_home_board_snapshot", {})
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+        self.assertEqual(requests, ["/boards/SyntheticBoard?fields=id%2Cname%2Curl%2Cclosed%2Cdesc"])
+        self.assertEqual(result["content"][0]["text"], "trello.upstream_http_error status=302")
+
+    def test_timeout_reason_is_redacted(self):
+        with patch("home_mcp_server.trello.urlopen", side_effect=TimeoutError("synthetic secret private URL")):
             result = call_trello_tool(self.client, "trello_get_home_board_snapshot", {})
         self.assertEqual(result["content"][0]["text"], "trello.upstream_unavailable")
 

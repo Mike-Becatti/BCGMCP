@@ -25,6 +25,14 @@ policy version. Pre-v7 proposal history is retained, but its empty legacy resour
 digest cannot be claimed. Bootstrap and restore apply and validate the whole
 chain through version 7; the separate delivery schema remains version 1.
 
+`0008_prepared_mutations.sql` preserves all previous snapshots while adding
+SHARED/ASSIGNED ownership selectors, versioned connector directories, explicit
+legacy/prepared proposal kinds, and authenticated encrypted prepared-plan storage.
+Bootstrap and staged restore now validate the full chain through schema 8. Legacy
+proposal APIs cannot confirm/claim/execute prepared rows. Restore terminalizes
+nonterminal proposals and removes encrypted plans in the sanitation transaction.
+See `docs/security/prepared-mutations.md` for the exact coordinator and wire seam.
+
 The schema stores passwordless challenge and session hashes, policy metadata,
 opaque secret references, redacted audit metadata, and immutable proposal bindings.
 It never stores plaintext login codes, session tokens, connector secrets, or raw

@@ -34,6 +34,8 @@ from .models import (
     RequestContext,
     ResourceRef,
     StartupProfile,
+    SharingScope,
+    ResourceTargetKind,
     ToolAuthorizationResult,
     ToolSecurityDescriptor,
 )
@@ -59,11 +61,36 @@ from .proposals import (
     ProposalService,
     arguments_digest,
     canonical_arguments,
+    canonical_task_digest,
+)
+from .connector_directory import ConnectorResourceDirectory, ConnectorDirectoryRegistry
+from .mutation_plans import (
+    CanonicalPreparedMutation, TargetFacts, CreatedResourceReceipt, CreatedResourceSummary,
+    PreflightAuthorization, PreparedAuthorization, PreparedProposalLease,
+    ProposalPreview, ProposalConfirmation, ProposalStatus,
+    make_planned_create_target, validate_target_resource_id,
 )
 from .restore_sanitize import RestoreSanitationResult, sanitize_restored_security_state
 
 __all__ = [
     "Action",
+    "SharingScope",
+    "ResourceTargetKind",
+    "ConnectorResourceDirectory",
+    "ConnectorDirectoryRegistry",
+    "CanonicalPreparedMutation",
+    "TargetFacts",
+    "CreatedResourceReceipt",
+    "CreatedResourceSummary",
+    "PreflightAuthorization",
+    "PreparedAuthorization",
+    "PreparedProposalLease",
+    "ProposalPreview",
+    "ProposalConfirmation",
+    "ProposalStatus",
+    "make_planned_create_target",
+    "validate_target_resource_id",
+    "canonical_task_digest",
     "AgentMailDeliveryError",
     "AgentMailEmailCodeDelivery",
     "AuditSink",

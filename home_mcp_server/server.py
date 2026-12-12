@@ -21,6 +21,7 @@ from .runtime import (
 from .security import Action, AuthorizedToolCall, RequestContext, ResourceRef, StartupProfile
 from .security.person_labels import PersonLabelDirectory
 from .tool_errors import RpcError, ToolError
+from .task_rpc import TASK_RPC_SCHEMAS, validate_rpc_identifiers
 
 if TYPE_CHECKING:
     from .integrations.ynab.client import YnabReadClient
@@ -202,6 +203,10 @@ def _dispatch(
         )
     if method == "ping":
         return _jsonrpc_result(request_id, {})
+    if method in TASK_RPC_SCHEMAS:
+        if not isinstance(client, ServerRuntime):
+            return _jsonrpc_error(request_id, -32601, "Method not found")
+        return _jsonrpc_result(request_id, _secure_task_rpc(client, method, params))
     if method == "tools/list":
         if isinstance(client, ServerRuntime):
             return _jsonrpc_result(request_id, {"tools": _secure_tools_list(client, params)})
@@ -261,6 +266,30 @@ def _dispatch(
     return _jsonrpc_error(request_id, -32601, f"Method not found: {method}")
 
 
+def _secure_task_rpc(runtime: ServerRuntime, method: str, params: Any) -> dict[str, Any]:
+    if not isinstance(params, dict):
+        raise RpcError(-32602, "Invalid task request parameters.")
+    now = datetime.now(timezone.utc)
+    context = _verified_context(runtime, params, now)
+    payload = {key: value for key, value in params.items() if key != "_meta"}
+    try:
+        validated = validate_arguments(TASK_RPC_SCHEMAS[method], payload)
+        validate_rpc_identifiers(validated)
+    except ValueError as exc:
+        raise RpcError(-32602, str(exc)) from exc
+    if runtime.task_broker is None:
+        raise RpcError(-32603, "Task broker is unavailable.")
+    try:
+        result = runtime.task_broker.invoke(method, context, validated, now=now)
+        if not isinstance(result, dict):
+            raise TypeError("Task broker returned an invalid response.")
+        return result
+    except RpcError:
+        raise
+    except Exception as exc:
+        raise RpcError(-32603, "Task request failed.") from exc
+
+
 def _secure_tools_list(runtime: ServerRuntime, params: Any) -> list[dict[str, Any]]:
     if not isinstance(params, dict) or set(params) - {"_meta"}:
         raise RpcError(-32602, "Invalid tools/list parameters.")
@@ -269,7 +298,17 @@ def _secure_tools_list(runtime: ServerRuntime, params: Any) -> list[dict[str, An
     tools: list[dict[str, Any]] = []
     for name in sorted(runtime.bindings):
         binding = runtime.bindings[name]
+        if not binding.model_visible:
+            continue
         _require_binding_descriptor(binding)
+        if (getattr(binding.descriptor, "requires_prepared_mutation", False)
+            or runtime.task_broker is not None and name in {"todoist_list_daily_routines", "trello_list_home_cards"}):
+            try:
+                runtime.security.proposals.authorize_preflight(context, name, {}, now=now)
+            except Exception:
+                continue
+            tools.append(copy.deepcopy(dict(binding.tool)))
+            continue
         result = runtime.security.kernel.authorize_tool(context, name, {}, now)
         try:
             runtime.security.audit.record_authorization(context, name, result, now=now)
@@ -299,6 +338,8 @@ def _secure_tool_call(runtime: ServerRuntime, params: Any) -> dict[str, Any]:
         except Exception as exc:
             raise RpcError(-32603, "Internal error") from exc
         return _tool_error("Access denied.")
+    if not binding.model_visible:
+        return _tool_error("Access denied.")
     _require_binding_descriptor(binding)
     schema = binding.tool.get("inputSchema")
     if not isinstance(schema, dict):
@@ -307,6 +348,14 @@ def _secure_tool_call(runtime: ServerRuntime, params: Any) -> dict[str, Any]:
         arguments = validate_arguments(schema, raw_arguments)
     except ValueError as exc:
         raise RpcError(-32602, str(exc)) from exc
+
+    if binding.descriptor.action is not Action.VIEW and binding.descriptor.connector_audience in {"todoist", "trello"}:
+        if runtime.task_broker is None:
+            return _tool_error("Task broker is unavailable; operation was not dispatched.")
+        evidence = _meta_string(params, PROPOSAL_META_KEY, required=False)
+        return runtime.task_broker.execute(context, name, arguments, evidence, now=now)
+    if name in {"todoist_list_daily_routines", "trello_list_home_cards"} and runtime.task_broker is not None:
+        return runtime.task_broker.read_as_tool(context, name, arguments, now=now)
 
     authorization = runtime.security.kernel.authorize_tool(context, name, arguments, now)
     try:

@@ -15,6 +15,8 @@ from .models import (
     StartupProfile,
     ToolSecurityDescriptor,
     require_aware,
+    SharingScope,
+    validate_target_resource_id,
 )
 
 
@@ -26,6 +28,8 @@ class RuleEffect(str, Enum):
 class OwnershipScope(str, Enum):
     ANY = "any"
     SELF = "self"
+    SHARED = "shared"
+    ASSIGNED = "assigned"
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +73,10 @@ class PolicyRule:
             resource.owner_principal_id is None
             or resource.owner_principal_id != context.principal_id
         ):
+            return False
+        if self.ownership_scope is OwnershipScope.SHARED and resource.sharing_scope is not SharingScope.HOUSEHOLD:
+            return False
+        if self.ownership_scope is OwnershipScope.ASSIGNED and resource.owner_principal_id is None:
             return False
         return self.resource_id is None or self.resource_id == resource.resource_id
 
@@ -160,6 +168,10 @@ class PolicyEngine:
         if context.household_id != resource.household_id:
             return self.deny("resource.cross_household", descriptor)
         if descriptor.resource_type != resource.resource_type:
+            return self.deny("tool.target_invalid", descriptor)
+        try:
+            validate_target_resource_id(descriptor, resource)
+        except ValueError:
             return self.deny("tool.target_invalid", descriptor)
         if descriptor.required_auth_freshness is not None:
             if now - context.authenticated_at > descriptor.required_auth_freshness:

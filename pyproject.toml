@@ -10,8 +10,19 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []
 
+[project.optional-dependencies]
+family-security = [
+    "cryptography==51.0.1",
+    "cffi==2.1.1; platform_python_implementation != 'PyPy'",
+    "pycparser==2.23; platform_python_implementation != 'PyPy'",
+    "typing-extensions==4.15.0; python_version < '3.11'",
+]
+
 [project.scripts]
 home-mcp-server = "home_mcp_server.server:main"
 
 [tool.setuptools.packages.find]
 include = ["home_mcp_server*"]
+
+[tool.setuptools.package-data]
+"home_mcp_server.security" = ["migrations/*.sql", "delivery_migrations/*.sql"]

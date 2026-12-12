@@ -90,7 +90,9 @@ class TodoistFamilyRuntimeTests(unittest.TestCase):
         return response, peer
 
     def test_collection_virtual_resource_and_exact_readonly_registry(self):
-        self.assertEqual(set(self.bindings), {TOOL, "todoist_get_daily_routines_snapshot"})
+        self.assertEqual({name for name, binding in self.bindings.items() if binding.model_visible},
+                         {TOOL, "todoist_get_daily_routines_snapshot"})
+        self.assertFalse(self.bindings["home_todoist_task_options"].model_visible)
         resource = self.registry.require(TOOL).target_resolver(self.first, {"label": "Second"})
         self.assertEqual(resource.resource_id, f"collection:{PROJECT}")
         self.assertEqual(resource.collection_id, PROJECT)

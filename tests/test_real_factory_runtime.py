@@ -17,7 +17,7 @@ from home_mcp_server.security import (
     PolicyEngine,
     PolicySecurityKernel,
 )
-from home_mcp_server.security.factories import DISPATCHER_AUDIENCE
+from home_mcp_server.security.factories import DISPATCHER_AUDIENCE, SqliteProposalCoordinator
 from home_mcp_server.security.factory_config import load_factory_config
 from home_mcp_server.security.sqlite_store import SqliteSecurityStore
 
@@ -103,6 +103,7 @@ def _descriptor(
         "resource_id": resource_id,
         "connector_audience": audience,
         "risk_class": "standard",
+        "requires_prepared_mutation": action != "view",
     }
     if name == "todoist_list_daily_routines":
         descriptor.update(
@@ -130,6 +131,13 @@ def _rule(
     }
     if operation == "todoist.task.list":
         rule.update(collection_id=TODOIST_PROJECT, ownership_scope="self")
+    if operation == "todoist.task.create":
+        rule.update(resource_id=None, collection_id=TODOIST_PROJECT, ownership_scope="self")
+    if operation == "trello.card.list":
+        rule.update(collection_id=TRELLO_BOARD, ownership_scope="self")
+    if operation.endswith(".options.view"):
+        rule.update(resource_id=None, collection_id=TODOIST_PROJECT if operation.startswith("todoist") else TRELLO_BOARD,
+                    ownership_scope="self")
     return rule
 
 
@@ -157,6 +165,17 @@ def _policy() -> dict[str, object]:
             {"label": "Peer", "principal_id": str(PRINCIPAL_ID)},
             {"label": "Unbound", "principal_id": None},
         ],
+        "connector_directories": [{
+            "connector_audience": "todoist", "collection_id": TODOIST_PROJECT,
+            "people": [{"kind": "assignment_label", "external_id": "labelpeer123",
+                        "principal_id": str(PRINCIPAL_ID)}],
+            "visibility": [], "categories": [],
+        }, {
+            "connector_audience": "trello", "collection_id": TRELLO_BOARD,
+            "people": [{"kind": "assignment_label", "external_id": "trellopeer123",
+                        "principal_id": str(PRINCIPAL_ID)}],
+            "visibility": [], "categories": [],
+        }],
         "descriptors": [
             _descriptor(
                 "trello_list_home_cards", "view", "trello.card.list",
@@ -168,15 +187,21 @@ def _policy() -> dict[str, object]:
             ),
             _descriptor(
                 "todoist_create_daily_routine", "create", "todoist.task.create",
-                "todoist.project", TODOIST_PROJECT, "todoist",
+                "todoist.task", TODOIST_PROJECT, "todoist",
             ),
+            _descriptor("home_todoist_task_options", "view", "todoist.options.view",
+                        "todoist.option", TODOIST_PROJECT, "todoist"),
+            _descriptor("home_trello_task_options", "view", "trello.options.view",
+                        "trello.option", TRELLO_BOARD, "trello"),
         ],
         "rules": [
             _rule("trello-catalog", "view", "trello.card.list", "trello.card", TRELLO_BOARD),
             _rule("trello-item", "view", "trello.card.list", "trello.card", "trello-allowed"),
             _rule("todoist-catalog", "view", "todoist.task.list", "todoist.task", f"collection:{TODOIST_PROJECT}"),
             _rule("todoist-item", "view", "todoist.task.list", "todoist.task", "todoist-allowed"),
-            _rule("todoist-create", "create", "todoist.task.create", "todoist.project", TODOIST_PROJECT),
+            _rule("todoist-create", "create", "todoist.task.create", "todoist.task", TODOIST_PROJECT),
+            _rule("todoist-options", "view", "todoist.options.view", "todoist.option", TODOIST_PROJECT),
+            _rule("trello-options", "view", "trello.options.view", "trello.option", TRELLO_BOARD),
         ],
     }
 
@@ -188,6 +213,7 @@ class RealFactoryRuntimeTests(unittest.TestCase):
         self.policy_path = self.directory / "policy.json"
         self.key_path = self.directory / "context.key"
         self.database_path = self.directory / "security.sqlite3"
+        self.events_path = self.directory / "provider-events.txt"
         self.policy_path.write_text(json.dumps(_policy()), encoding="utf-8")
         self.key_path.write_bytes(KEY)
         self.environment = {
@@ -197,6 +223,7 @@ class RealFactoryRuntimeTests(unittest.TestCase):
             "HOME_MCP_SECURITY_CONTEXT_KEY_FILE": str(self.key_path),
             "SYNTHETIC_TRELLO_BOARD_ID": TRELLO_BOARD,
             "SYNTHETIC_TODOIST_PROJECT_ID": TODOIST_PROJECT,
+            "SYNTHETIC_PROVIDER_EVENTS": str(self.events_path),
         }
         self.process: FamilyProcess | None = None
 
@@ -279,21 +306,16 @@ class RealFactoryRuntimeTests(unittest.TestCase):
         config, store, context, envelope = self._context_and_store()
         arguments = {"content": "Synthetic routine", "due_string": "every day"}
         descriptor = config.descriptors.require("todoist_create_daily_routine")
-        now = datetime.now(timezone.utc)
-        authorization = PolicySecurityKernel(
-            config.descriptors, PolicyEngine(config.policy)
-        ).authorize_tool(context, descriptor.tool_name, arguments, now)
-        self.assertIsNotNone(authorization.authorized_call)
-        proposal_id, _ = store.create_proposal(
-            context,
-            descriptor,
-            authorization.authorized_call.resource,
-            arguments,
-            expires_at=now + timedelta(minutes=5),
-            now=now,
-        )
-        evidence, _, _, _ = store.confirm_proposal(proposal_id, context, now=now)
         self.process = FamilyProcess(self.environment)
+        preview = self.process.request(10, "home/proposals/create", {
+            "tool_name": descriptor.tool_name, "arguments": arguments,
+            **self._meta(envelope),
+        })["result"]
+        proposal_id = preview["proposal_id"]
+        confirmation = SqliteProposalCoordinator(store).confirm_prepared(
+            context, proposal_id, preview["binding_sha256"], now=datetime.now(timezone.utc)
+        )
+        evidence = confirmation.evidence
 
         without_confirmation = self.process.request(1, "tools/call", {
             "name": descriptor.tool_name,
@@ -354,6 +376,181 @@ class RealFactoryRuntimeTests(unittest.TestCase):
                         process.request(1, "tools/list")
                 finally:
                     process.close()
+
+    def _confirmed_prepared(self, scenario=None):
+        _, store, context, envelope = self._context_and_store()
+        if scenario:
+            self.environment["SYNTHETIC_TASK_SCENARIO"] = scenario
+        self.process = FamilyProcess(self.environment)
+        arguments = {"content": "Synthetic routine", "due_string": "every day"}
+        preview = self.process.request(1, "home/proposals/create", {
+            "tool_name": "todoist_create_daily_routine", "arguments": arguments,
+            **self._meta(envelope),
+        })["result"]
+        confirmation = SqliteProposalCoordinator(store).confirm_prepared(
+            context, preview["proposal_id"], preview["binding_sha256"], now=datetime.now(timezone.utc)
+        )
+        return envelope, arguments, preview, confirmation.evidence
+
+    def _events(self):
+        return self.events_path.read_text(encoding="utf-8").splitlines() if self.events_path.exists() else []
+
+    def _assert_outcome(self, scenario, expected, writes):
+        envelope, arguments, preview, evidence = self._confirmed_prepared(scenario)
+        params = {"name": "todoist_create_daily_routine", "arguments": arguments,
+                  **self._meta(envelope, evidence)}
+        response = self.process.request(2, "tools/call", params)["result"]
+        self.assertTrue(response["isError"])
+        status = self.process.request(3, "home/proposals/status", {
+            "proposal_id": preview["proposal_id"], **self._meta(envelope),
+        })["result"]
+        self.assertEqual(status["state"], expected)
+        self.assertFalse(status["retry_allowed"])
+        self.assertEqual(self._events().count("WRITE"), writes)
+        replay = self.process.request(4, "tools/call", params)["result"]
+        self.assertTrue(replay["isError"])
+        self.assertEqual(self._events().count("WRITE"), writes)
+
+    def test_changed_facts_before_claim_require_new_proposal(self):
+        self._assert_outcome("changed_before_claim", "rejected", 0)
+
+    def test_changed_facts_before_dispatch_are_known_no_effect(self):
+        self._assert_outcome("changed_before_dispatch", "failed_before_effect", 0)
+
+    def test_domain_known_no_effect_is_recorded_even_after_executing_state(self):
+        self._assert_outcome("known_no_effect", "failed_before_effect", 0)
+
+    def test_domain_ambiguous_dispatch_is_never_retried(self):
+        self._assert_outcome("ambiguous_after_dispatch", "ambiguous_after_dispatch", 1)
+
+    def test_missing_preflight_grant_denies_before_provider_get(self):
+        policy = _policy()
+        policy["rules"] = [rule for rule in policy["rules"] if rule["operation"] != "todoist.task.create"]
+        self.policy_path.write_text(json.dumps(policy), encoding="utf-8")
+        _, _, _, envelope = self._context_and_store()
+        self.process = FamilyProcess(self.environment)
+        response = self.process.request(1, "home/proposals/create", {
+            "tool_name": "todoist_create_daily_routine", "arguments": {"content": "Synthetic"},
+            **self._meta(envelope),
+        })
+        self.assertIn("error", response)
+        self.assertEqual(self._events(), [])
+
+    def test_missing_audit_sink_denies_before_provider_get(self):
+        _, _, _, envelope = self._context_and_store()
+        self.process = FamilyProcess(self.environment)
+        self.process.request(1, "ping")
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            connection.execute("CREATE TRIGGER fail_preflight_audit BEFORE INSERT ON audit_events "
+                               "BEGIN SELECT RAISE(ABORT,'synthetic audit failure'); END")
+            connection.commit()
+        response = self.process.request(2, "home/proposals/create", {
+            "tool_name": "todoist_create_daily_routine", "arguments": {"content": "Synthetic"},
+            **self._meta(envelope),
+        })
+        self.assertIn("error", response)
+        self.assertEqual(self._events(), [])
+
+    def test_original_intent_substitution_denies_before_provider_get(self):
+        envelope, arguments, _, evidence = self._confirmed_prepared()
+        before = self._events()
+        response = self.process.request(2, "tools/call", {
+            "name": "todoist_create_daily_routine", "arguments": {**arguments, "content": "Changed"},
+            **self._meta(envelope, evidence),
+        })["result"]
+        self.assertTrue(response["isError"])
+        self.assertEqual(self._events(), before)
+
+    def test_model_free_list_and_options_return_only_public_authorized_fields(self):
+        _, _, _, envelope = self._context_and_store()
+        self.process = FamilyProcess(self.environment)
+        listing = self.process.request(1, "home/tasks/list", {
+            "connector": "todoist", **self._meta(envelope),
+        })["result"]
+        self.assertEqual([item["id"] for item in listing["items"]], ["todoist-allowed"])
+        self.assertEqual(listing["schema_version"], 1)
+        self.assertIsNone(listing["next_cursor"])
+        self.assertNotIn("PRIVATE", json.dumps(listing))
+        self.assertNotIn("999", json.dumps(listing))
+        options = self.process.request(2, "home/tasks/options", {
+            "tool_name": "todoist_create_daily_routine", **self._meta(envelope),
+        })["result"]
+        self.assertEqual(options["assignees"], [{"id": "labelpeer123", "label": "Visible assignee"}])
+        self.assertNotIn("PRIVATE", json.dumps(options))
+        self.assertEqual(options["operations"][0]["input_schema"]["additionalProperties"], False)
+        self.assertNotIn("labels", options["operations"][0]["input_schema"]["properties"])
+
+    def _five_contexts(self):
+        policy = _policy()
+        policy["members"] = [{
+            "principal_id": str(uuid5(HOUSEHOLD_ID, "synthetic-person-" + str(index))),
+            "membership_id": str(uuid5(HOUSEHOLD_ID, "synthetic-membership-" + str(index))),
+            "login": f"person{index}@example.com", "display_name": f"Person {index}",
+            "role": "adult_member", "session_version": 1, "active": True,
+            "tailscale_subject": f"synthetic-user-{index}", "tailscale_login": f"person{index}@example.com",
+        } for index in range(5)]
+        policy["person_labels"] = [{"label": member["display_name"], "principal_id": member["principal_id"]}
+                                    for member in policy["members"]]
+        for directory in policy["connector_directories"]:
+            directory["people"] = [{"kind": "assignment_label", "external_id": f"personlabel{index}",
+                                     "principal_id": member["principal_id"]}
+                                    for index, member in enumerate(policy["members"])]
+        for rule in policy["rules"]:
+            if rule["operation"] in {"todoist.task.list", "trello.card.list"}:
+                rule["resource_id"] = None
+                rule["ownership_scope"] = "shared" if rule["operation"].startswith("trello") else "self"
+        self.policy_path.write_text(json.dumps(policy), encoding="utf-8")
+        config = load_factory_config(self.policy_path)
+        store = SqliteSecurityStore(self.database_path, config, KEY,
+                                    session_lifetime=timedelta(days=30), idle_lifetime=timedelta(days=7))
+        now = datetime.now(timezone.utc)
+        contexts = [store.context_for_login(member.login, now=now) for member in config.members]
+        envelopes = [HmacContextEnvelopeCodec(KEY).mint(
+            context, audience=DISPATCHER_AUDIENCE, now=now, lifetime=timedelta(minutes=5))
+            for context in contexts]
+        return contexts, envelopes
+
+    def test_five_principals_own_todoist_shared_trello_assignment_does_not_control_sharing(self):
+        contexts, envelopes = self._five_contexts()
+        self.environment["SYNTHETIC_FIVE_USERS"] = "1"
+        self.process = FamilyProcess(self.environment)
+        for index, envelope in enumerate(envelopes):
+            own = self.process.request(index * 2, "home/tasks/list", {
+                "connector": "todoist", **self._meta(envelope),
+            })["result"]
+            self.assertEqual([item["id"] for item in own["items"]], [f"todoist-person-{index}"])
+            shared = self.process.request(index * 2 + 1, "home/tasks/list", {
+                "connector": "trello", **self._meta(envelope),
+            })["result"]
+            self.assertEqual(len(shared["items"]), 5)
+            self.assertTrue(all(item["visibility"] == "household" for item in shared["items"]))
+            self.assertEqual(sum(item["owned_by_me"] for item in shared["items"]), 1)
+            for context in contexts:
+                self.assertNotIn(str(context.principal_id), json.dumps(shared))
+
+    def test_cursor_is_opaque_context_bound_and_reauthorizes_current_targets(self):
+        _, envelopes = self._five_contexts()
+        self.environment["SYNTHETIC_VISIBLE_TASK_COUNT"] = "105"
+        self.process = FamilyProcess(self.environment)
+        first = self.process.request(1, "home/tasks/list", {
+            "connector": "todoist", **self._meta(envelopes[0]),
+        })["result"]
+        self.assertEqual(len(first["items"]), 100)
+        cursor = first["next_cursor"]
+        self.assertIsInstance(cursor, str)
+        self.assertFalse(cursor.isdecimal())
+        before = self._events()
+        forged = self.process.request(2, "home/tasks/list", {
+            "connector": "todoist", "cursor": cursor, **self._meta(envelopes[1]),
+        })
+        self.assertEqual(forged["error"]["code"], -32602)
+        self.assertEqual(self._events(), before)
+        second = self.process.request(3, "home/tasks/list", {
+            "connector": "todoist", "cursor": cursor, **self._meta(envelopes[0]),
+        })["result"]
+        self.assertEqual(len(second["items"]), 5)
+        self.assertIsNone(second["next_cursor"])
+        self.assertGreater(len(self._events()), len(before))
 
 
 if __name__ == "__main__":

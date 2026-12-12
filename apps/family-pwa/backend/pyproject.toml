@@ -8,6 +8,9 @@ version = "0.1.0"
 description = "Private family PWA for the BCG Home MCP Server"
 requires-python = ">=3.12"
 dependencies = [
+  "cryptography==51.0.1",
+  "cffi==2.1.1",
+  "pycparser==2.23",
   "fastapi==0.167.0",
   "openai==2.54.0",
   "uvicorn[standard]==0.56.0",

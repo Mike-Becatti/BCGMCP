@@ -48,6 +48,8 @@ def _resource_digest(resource: ResourceRef) -> str:
         "owner_principal_id": str(resource.owner_principal_id) if resource.owner_principal_id else None,
         "sensitivity": resource.sensitivity,
         "collection_id": resource.collection_id,
+        "sharing_scope": resource.sharing_scope.value,
+        "target_kind": resource.target_kind.value,
     })
 
 
@@ -199,6 +201,8 @@ class SqliteSecurityStore:
             "restore_sanitizations",
             "ingress_assertion_nonces",
             "policy_person_labels",
+            "policy_connector_directories",
+            "prepared_mutation_plans",
         }
         actual_tables = {
             row[0]
@@ -281,6 +285,17 @@ class SqliteSecurityStore:
                             str(self.config.household_id), self.config.policy.version,
                             label, str(principal_id) if principal_id is not None else None,
                         ),
+                    )
+                connection.execute(
+                    "DELETE FROM policy_connector_directories WHERE household_id=? AND policy_version=?",
+                    (str(self.config.household_id), self.config.policy.version),
+                )
+                for directory in self.config.connector_directories.to_json():
+                    connection.execute(
+                        "INSERT INTO policy_connector_directories VALUES(?,?,?,?,?)",
+                        (str(self.config.household_id), self.config.policy.version,
+                         directory["connector_audience"], directory["collection_id"],
+                         json.dumps(directory, sort_keys=True, separators=(",", ":"))),
                     )
                 if policy_changed:
                     if membership_security_changes:
@@ -457,7 +472,13 @@ class SqliteSecurityStore:
             (label, str(principal) if principal is not None else None)
             for label, principal in self.config.person_labels.owner_by_label.items()
         }
-        return stored == expected and stored_labels == expected_labels
+        stored_directories = [json.loads(row[0]) for row in connection.execute(
+            "SELECT directory_json FROM policy_connector_directories "
+            "WHERE household_id=? AND policy_version=? ORDER BY connector_audience,collection_id",
+            (household_id, version),
+        )]
+        return (stored == expected and stored_labels == expected_labels
+                and stored_directories == self.config.connector_directories.to_json())
 
     def _seed_member(
         self,
@@ -1428,7 +1449,7 @@ class SqliteSecurityStore:
             row = connection.execute(
                 """
                 SELECT s.principal_id,s.membership_id,s.session_version,s.revoked_at,
-                       s.idle_expires_at,s.absolute_expires_at,
+                       s.idle_expires_at,s.absolute_expires_at,s.authenticated_at,
                        p.status principal_status,p.principal_type,
                        m.status membership_status,m.role,
                        m.session_version membership_session_version,
@@ -1453,6 +1474,9 @@ class SqliteSecurityStore:
         )
         if actual != expected:
             raise PermissionError("context.durable_binding_invalid")
+        # Context envelopes encode NumericDate seconds; DB sessions retain micros.
+        if int(context.authenticated_at.timestamp()) != int(_datetime(row["authenticated_at"]).timestamp()):
+            raise PermissionError("context.durable_binding_invalid")
         if row["revoked_at"] is not None or row["principal_status"] != "active":
             raise PermissionError("session.revoked")
         if row["membership_status"] != "active":
@@ -1474,6 +1498,8 @@ class SqliteSecurityStore:
     ) -> tuple[str, str]:
         require_aware(expires_at, "expires_at")
         require_aware(now, "now")
+        if descriptor.requires_prepared_mutation:
+            raise ProposalError("proposal.prepared_required")
         if descriptor.action.value == "view":
             raise ProposalError("proposal.view_not_allowed")
         if context.startup_profile is not StartupProfile.FAMILY:
@@ -1528,6 +1554,8 @@ class SqliteSecurityStore:
                 ).fetchone()
                 if row is None or row["principal_id"] != str(context.principal_id):
                     raise ProposalError("proposal.not_found")
+                if row["proposal_kind"] != "legacy":
+                    raise ProposalError("proposal.prepared_required")
                 binding = (
                     row["household_id"], row["session_id"], row["startup_profile"],
                     row["policy_version"],
@@ -1588,6 +1616,8 @@ class SqliteSecurityStore:
                 ).fetchone()
                 if row is None:
                     raise ProposalError("proposal.not_found")
+                if row["proposal_kind"] != "legacy" or descriptor.requires_prepared_mutation:
+                    raise ProposalError("proposal.prepared_required")
                 if row["state"] != MutationState.CONFIRMED.value:
                     raise ProposalError("proposal.not_claimable")
                 if now >= _datetime(row["expires_at"]):
@@ -1659,7 +1689,7 @@ class SqliteSecurityStore:
             updated = connection.execute(
                 """
                 UPDATE mutation_proposals SET state=?,updated_at=?,record_version=record_version+1
-                WHERE id=? AND state=?
+                WHERE id=? AND state=? AND proposal_kind='legacy'
                 """,
                 (state.value, _iso(now), str(proposal_id), MutationState.EXECUTING.value),
             )
@@ -1671,7 +1701,7 @@ class SqliteSecurityStore:
             updated = connection.execute(
                 """
                 UPDATE mutation_proposals SET state=?,updated_at=?,record_version=record_version+1
-                WHERE id=? AND state IN (?,?)
+                WHERE id=? AND state IN (?,?) AND proposal_kind='legacy'
                 """,
                 (
                     MutationState.FAILED_BEFORE_EFFECT.value, _iso(now), str(proposal_id),
@@ -1694,6 +1724,8 @@ class SqliteSecurityStore:
                 or row["session_id"] != str(context.session_id)
             ):
                 raise ProposalError("proposal.not_found")
+            if row["proposal_kind"] != "legacy":
+                raise ProposalError("proposal.prepared_required")
             updated = connection.execute(
                 """
                 UPDATE mutation_proposals
@@ -1719,7 +1751,7 @@ class SqliteSecurityStore:
             updated = connection.execute(
                 """
                 UPDATE mutation_proposals SET state=?,updated_at=?,record_version=record_version+1
-                WHERE id=? AND state=?
+                WHERE id=? AND state=? AND proposal_kind='legacy'
                 """,
                 (target.value, _iso(now), str(proposal_id), expected.value),
             )

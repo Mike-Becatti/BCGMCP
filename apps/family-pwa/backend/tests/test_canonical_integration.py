@@ -47,6 +47,22 @@ EMAIL_PROVIDER = "synthetic_email_provider:create_provider"
 
 class _SyntheticTodoistHandler(BaseHTTPRequestHandler):
     requests: list[tuple[str, str]] = []
+    drift = False
+
+    @classmethod
+    def tasks(cls):
+        return [
+            {'id': identifier, 'project_id': PROJECT_ID, 'content': title, 'labels': labels,
+             'parent_id': None, 'is_completed': False, 'description': '',
+             'due': {'date': '2026-12-12', 'is_recurring': True, 'string': 'every day'}}
+            for identifier, title, labels in (
+                ('task123456', 'Synthetic changed target' if cls.drift else 'Synthetic read-only routine', ['Person Alpha']),
+                ('task223456', 'Synthetic foreign routine', ['Person Beta']),
+                ('task323456', 'Synthetic non-app routine', ['Person Gamma']),
+                ('task423456', 'Synthetic mixed routine', ['Person Alpha', 'Person Gamma']),
+                ('task523456', 'Synthetic unknown routine', ['Unknown Person']),
+            )
+        ]
 
     def do_GET(self):
         type(self).requests.append(("GET", self.path))
@@ -54,23 +70,14 @@ class _SyntheticTodoistHandler(BaseHTTPRequestHandler):
         if path == f"/api/v1/projects/{PROJECT_ID}":
             self._json({"id": PROJECT_ID, "name": "BCG Daily Routines"})
         elif path == "/api/v1/tasks":
-            self._json(
-                {
-                    "results": [
-                        {
-                            "id": "task123456",
-                            "project_id": PROJECT_ID,
-                            "content": "Synthetic read-only routine",
-                            "labels": ["Person Alpha"],
-                        },
-                        {"id": "task223456", "project_id": PROJECT_ID, "content": "Synthetic foreign routine", "labels": ["Person Beta"]},
-                        {"id": "task323456", "project_id": PROJECT_ID, "content": "Synthetic non-app routine", "labels": ["Person Gamma"]},
-                        {"id": "task423456", "project_id": PROJECT_ID, "content": "Synthetic mixed routine", "labels": ["Person Alpha", "Person Gamma"]},
-                        {"id": "task523456", "project_id": PROJECT_ID, "content": "Synthetic unknown routine", "labels": ["Unknown Person"]},
-                    ],
-                    "next_cursor": None,
-                }
-            )
+            self._json({'results': self.tasks(), 'next_cursor': None})
+        elif path.startswith('/api/v1/tasks/'):
+            task = next((item for item in self.tasks() if item['id'] == path.rsplit('/', 1)[1]), None)
+            self._json(task) if task else self.send_error(404)
+        elif path.startswith('/api/v1/labels/'):
+            label_id = path.rsplit('/', 1)[1]
+            label = {'labelAlpha123': 'Person Alpha', 'labelBeta123': 'Person Beta', 'labelGamma123': 'Person Gamma'}.get(label_id)
+            self._json({'id': label_id, 'name': label}) if label else self.send_error(404)
         else:
             self.send_error(404)
 
@@ -115,6 +122,7 @@ def _descriptor(name, action, operation, resource_type):
         "resource_id": PROJECT_ID,
         "connector_audience": "todoist",
         "risk_class": "standard",
+        "requires_prepared_mutation": action != 'view',
     }
 
 
@@ -139,32 +147,35 @@ def _write_policy(path: Path):
             "todoist_create_daily_routine",
             "create",
             "todoist.task.create",
-            "todoist.project",
+            "todoist.task",
         ),
         _descriptor(
             "todoist_update_daily_routine",
             "update",
             "todoist.task.update",
-            "todoist.project",
+            "todoist.task",
         ),
         _descriptor(
             "todoist_complete_daily_routine",
             "complete",
             "todoist.task.complete",
-            "todoist.project",
+            "todoist.task",
         ),
         _descriptor(
             "todoist_reopen_daily_routine",
             "update",
             "todoist.task.reopen",
-            "todoist.project",
+            "todoist.task",
         ),
     ]
-    allowed = descriptors[:3]
-    descriptors[1].update(
-        target_scope="self_collection", collection_id=PROJECT_ID,
-        resource_id=f"collection:{PROJECT_ID}",
-    )
+    # Snapshot is registered but ungranted; options is internal/non-model VIEW.
+    descriptors.append(_descriptor('home_todoist_task_options', 'view', 'todoist.options.view', 'todoist.option'))
+    for item in descriptors:
+        if item['tool_name'] != 'todoist_get_daily_routines_snapshot':
+            item.update(collection_id=PROJECT_ID, resource_id=f'collection:{PROJECT_ID}')
+            if item['action'] == 'view':
+                item['target_scope'] = 'self_collection'
+    allowed = [item for item in descriptors if item['tool_name'] in {'todoist_list_daily_routines', 'todoist_create_daily_routine', 'todoist_update_daily_routine', 'home_todoist_task_options'}]
     policy = {
         "household": {
             "id": str(household_id),
@@ -201,6 +212,13 @@ def _write_policy(path: Path):
             {"label": "Person Beta", "principal_id": str(denied_principal)},
             {"label": "Person Gamma", "principal_id": None},
         ],
+        'connector_directories': [{
+            'connector_audience': 'todoist', 'collection_id': PROJECT_ID,
+            'people': [
+                {'kind': 'assignment_label', 'external_id': identifier, 'principal_id': owner}
+                for identifier, owner in [('labelAlpha123', str(allowed_principal)), ('labelBeta123', str(denied_principal)), ('labelGamma123', None)]
+            ], 'visibility': [], 'categories': [],
+        }],
         "rules": [
             {
                 "id": str(uuid4()),
@@ -209,13 +227,13 @@ def _write_policy(path: Path):
                 "operation": item["operation"],
                 "resource_type": item["resource_type"],
                 "principal_id": str(allowed_principal),
+                'collection_id': PROJECT_ID, 'ownership_scope': 'self',
             }
             for item in allowed
         ],
     }
     for rule in policy["rules"]:
-        if rule["operation"] == "todoist.task.list":
-            rule.update(collection_id=PROJECT_ID, ownership_scope="self")
+        rule.update(collection_id=PROJECT_ID, ownership_scope="self")
     path.write_text(json.dumps(policy), encoding="utf-8")
 
 
@@ -271,6 +289,7 @@ def canonical_environment(tmp_path, monkeypatch):
     ingress_keyring.chmod(stat.S_IREAD)
     server = ThreadingHTTPServer(("127.0.0.1", 0), _SyntheticTodoistHandler)
     _SyntheticTodoistHandler.requests = []
+    _SyntheticTodoistHandler.drift = False
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     monkeypatch.setenv("HOME_MCP_SECURITY_FACTORY", MCP_FACTORY)
@@ -452,7 +471,7 @@ async def test_canonical_login_read_flow_and_denials(canonical_environment):
             "todoist_list_daily_routines", {}, allowed.context_envelope
         )
         assert result["isError"] is False
-        assert result["structuredContent"]["tasks"][0]["content"] == "Synthetic read-only routine"
+        assert result["structuredContent"]["tasks"][0]["title"] == "Synthetic read-only routine"
         assert await client.list_tools(denied.context_envelope) == []
         with pytest.raises(McpError):
             await client.list_tools("forged-context-envelope")
@@ -467,11 +486,12 @@ async def test_canonical_login_read_flow_and_denials(canonical_environment):
 async def test_real_readonly_subprocess_filters_both_users_before_model_and_hides_metadata(canonical_environment, monkeypatch):
     policy_path = Path(os.environ["HOME_MCP_SECURITY_POLICY_FILE"])
     policy = json.loads(policy_path.read_text())
-    policy["descriptors"] = policy["descriptors"][:2]
+    policy["descriptors"] = [item for item in policy["descriptors"] if item['tool_name'] in {'todoist_get_daily_routines_snapshot', 'todoist_list_daily_routines', 'home_todoist_task_options'}]
     policy["rules"] = [
         {"id": str(uuid4()), "effect": "allow", "action": "view", "operation": "todoist.task.list", "resource_type": "todoist.task", "principal_id": member["principal_id"], "collection_id": PROJECT_ID, "ownership_scope": "self"}
         for member in policy["members"]
     ]
+    policy['rules'] += [dict(rule, id=str(uuid4()), operation='todoist.options.view', resource_type='todoist.option') for rule in policy['rules']]
     policy_path.write_text(json.dumps(policy))
     monkeypatch.setenv("HOME_MCP_TODOIST_ACCESS", "read-only")
     gateway = load_security_gateway(canonical_environment)
@@ -486,7 +506,7 @@ async def test_real_readonly_subprocess_filters_both_users_before_model_and_hide
             assert [t["name"] for t in await client.list_tools(actor.context_envelope)] == ["todoist_list_daily_routines"]
             result = await client.call_tool("todoist_list_daily_routines", {}, actor.context_envelope)
             assert result["isError"] is False
-            assert set(result["structuredContent"]) == {"tasks"}
+            assert set(result["structuredContent"]) == {"tasks", 'next_cursor'}
             assert [task["id"] for task in result["structuredContent"]["tasks"]] == [expected_id]
             text_payload = json.loads(result["content"][0]["text"])
             assert text_payload == result["structuredContent"]
@@ -633,16 +653,24 @@ async def test_canonical_proposal_evidence_reaches_dispatcher_without_external_w
     try:
         raw_tools = await client.list_tools(actor.context_envelope)
         secured = {tool.name: tool for tool in gateway.secure_catalog(actor, raw_tools)}
-        arguments = {"content": "   ", "due_string": "tomorrow"}
-        selected = secured["todoist_create_daily_routine"]
-        proposal = await gateway.propose_action(
-            actor,
-            selected,
-            arguments,
-            expires_at=(datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
-        )
-        confirmation = await gateway.confirm_proposal(actor, proposal.id)
+        selected = secured['todoist_update_daily_routine']
+        assert selected.descriptor.requires_prepared_mutation is True
+        before = len(_SyntheticTodoistHandler.requests)
+        from home_mcp_server.security.proposals import ProposalError
+        with pytest.raises(ProposalError, match='proposal.prepared_required'):
+            await gateway.propose_action(actor, selected, {'task_id': 'task123456', 'content': 'Public title'}, expires_at=(datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat())
+        with pytest.raises(McpError):
+            await client.task_request('home/proposals/create', {'tool_name': 'todoist_create_daily_routine', 'arguments': {'content': '   ', 'due_string': 'tomorrow'}}, actor.context_envelope)
+        assert len(_SyntheticTodoistHandler.requests) == before
+        arguments = {'task_id': 'task123456', 'content': 'Public proposed title'}
+        proposal = await client.task_request('home/proposals/create', {'tool_name': selected.name, 'arguments': arguments}, actor.context_envelope)
+        assert proposal['preview']['schema_version'] == 1
+        assert proposal['preview']['changes']
+        confirmation = await gateway.confirm_prepared(actor, proposal['proposal_id'], proposal['binding_sha256'])
         assert isinstance(confirmation.evidence, str) and confirmation.evidence
+        # The immutable preview was valid. A changed provider target must now
+        # cancel before dispatch, rather than executing a stale confirmation.
+        _SyntheticTodoistHandler.drift = True
         result = await client.call_tool(
             selected.name,
             arguments,
@@ -652,8 +680,7 @@ async def test_canonical_proposal_evidence_reaches_dispatcher_without_external_w
     finally:
         await client.close()
     assert result["isError"] is True
-    assert "Confirmation is invalid" not in result["content"][0]["text"]
-    assert "content" in result["content"][0]["text"].lower()
+    assert 'changed' in result['content'][0]['text'].lower()
     assert not any(method == "POST" for method, _ in _SyntheticTodoistHandler.requests)
 
 
@@ -924,3 +951,65 @@ def test_canonical_production_inputs_fail_closed_individually(tmp_path, monkeypa
         load_family_runtime(None, str(settings.security_database))
     with pytest.raises(ValueError, match="HOME_MCP_SECURITY_DATABASE"):
         load_family_runtime(MCP_FACTORY, None)
+
+
+def test_production_task_http_routes_require_session_context_csrf_and_binding(canonical_environment):
+    settings = replace(canonical_environment, environment='production')
+    gateway = load_security_gateway(settings)
+    token = asyncio.run(_login(gateway, settings, ALLOWED_LOGIN))
+    peer = StdioMcpClient(settings.mcp_command)
+
+    class NoModel:
+        calls = 0
+        async def respond(self, **kwargs):
+            self.calls += 1
+            raise AssertionError('Direct task browsing/actions must not call the model')
+
+    model = NoModel()
+    app = create_app(settings, security=gateway, mcp=peer, model=model)
+
+    def signed(method, path, query='', *, csrf=False, foreign=False):
+        headers = _request(method=method, path=path, query=query.encode(), host='testserver', **({'tailscale_login': DENIED_TAILSCALE_LOGIN, 'tailscale_subject': DENIED_TAILSCALE_SUBJECT} if foreign else {})).headers
+        if csrf: headers['X-Home-PWA-CSRF'] = '1'
+        return headers
+
+    with TestClient(app, base_url='https://testserver') as client:
+        assert client.get('/api/tasks?connector=todoist', headers=signed('GET', '/api/tasks', 'connector=todoist')).status_code == 401
+        client.cookies.set('home_mcp_session', token)
+        assert client.get('/api/tasks?connector=todoist', headers={'Tailscale-User-Login': ALLOWED_TAILSCALE_LOGIN}).status_code == 401
+        fresh = signed('GET', '/api/tasks', 'connector=todoist')
+        tasks = client.get('/api/tasks?connector=todoist', headers=fresh)
+        assert tasks.status_code == 200
+        assert [item['id'] for item in tasks.json()['items']] == ['task123456']
+        assert client.get('/api/tasks?connector=todoist', headers=fresh).status_code == 401
+        assert client.get('/api/tasks?connector=todoist', headers=signed('GET', '/api/tasks', 'connector=todoist', foreign=True)).status_code == 401
+        options_query = 'tool_name=todoist_update_daily_routine&target_id=task123456'
+        options = client.get('/api/tasks/options?' + options_query, headers=signed('GET', '/api/tasks/options', options_query))
+        assert options.status_code == 200 and options.json()['operations']
+        assert all(option['label'] != 'Person Beta' for option in options.json()['assignees'])
+        intent = {'tool_name': 'todoist_update_daily_routine', 'arguments': {'task_id': 'task123456', 'content': 'Public route proposed title'}}
+        assert client.post('/api/task-proposals', headers=signed('POST', '/api/task-proposals'), json=intent).status_code == 403
+        assert client.post('/api/task-proposals', headers=signed('POST', '/api/task-proposals', csrf=True), json={**intent, 'principal_id': 'forged'}).status_code == 422
+        proposal = client.post('/api/task-proposals', headers=signed('POST', '/api/task-proposals', csrf=True), json=intent)
+        assert proposal.status_code == 200
+        review = proposal.json()
+        assert review['preview']['changes']['Routine'] == 'Synthetic read-only routine'
+        path = '/api/task-proposals/' + review['proposal_id']
+        assert client.get(path, headers=signed('GET', path)).json() == review
+        assert client.get(path + '/status', headers=signed('GET', path + '/status')).json()['state'] == 'proposed'
+        assert client.post(path + '/confirm', headers=signed('POST', path + '/confirm', csrf=True), json={'binding_sha256': 'b' * 64}).status_code == 409
+        assert not any(method == 'POST' for method, _ in _SyntheticTodoistHandler.requests)
+        # Confirm a valid immutable review after provider drift: canonical denial,
+        # zero write and a non-retryable status receipt instead of false success.
+        _SyntheticTodoistHandler.drift = True
+        outcome = client.post(path + '/confirm', headers=signed('POST', path + '/confirm', csrf=True), json={'binding_sha256': review['binding_sha256']})
+        assert outcome.status_code == 200
+        assert outcome.json()['state'] != 'succeeded' and outcome.json()['retry_allowed'] is False
+        assert client.post(path + '/confirm', headers=signed('POST', path + '/confirm', csrf=True), json={'binding_sha256': review['binding_sha256']}).status_code == 409
+        assert not any(method == 'POST' for method, _ in _SyntheticTodoistHandler.requests)
+        _SyntheticTodoistHandler.drift = False
+        second = client.post('/api/task-proposals', headers=signed('POST', '/api/task-proposals', csrf=True), json=intent).json()
+        cancel_path = '/api/task-proposals/' + second['proposal_id'] + '/cancel'
+        assert client.post(cancel_path, headers=signed('POST', cancel_path), json={}).status_code == 403
+        assert client.post(cancel_path, headers=signed('POST', cancel_path, csrf=True), json={}).json()['state'] == 'rejected'
+    assert model.calls == 0

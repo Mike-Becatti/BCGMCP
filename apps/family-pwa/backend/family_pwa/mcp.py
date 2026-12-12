@@ -66,15 +66,21 @@ def family_child_environment(source: dict[str, str] | None = None) -> dict[str, 
         if name in _FAMILY_CHILD_ENVIRONMENT
     }
     environment["HOME_MCP_PROFILE"] = "family"
-    token_path = parent.get("HOME_MCP_TODOIST_TOKEN_FILE")
-    if token_path:
-        path = Path(token_path)
-        if not path.is_absolute() or not path.is_file() or path.stat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH):
-            raise ValueError("Todoist token file must be absolute, regular and read-only.")
+    for setting, destination, label in (
+        ('HOME_MCP_TODOIST_TOKEN_FILE', 'HOME_MCP_TODOIST_TOKEN', 'Todoist token'),
+        ('HOME_MCP_TRELLO_API_KEY_FILE', 'HOME_MCP_TRELLO_API_KEY', 'Trello key'),
+        ('HOME_MCP_TRELLO_TOKEN_FILE', 'HOME_MCP_TRELLO_TOKEN', 'Trello token'),
+    ):
+        secret_path = parent.get(setting)
+        if not secret_path:
+            continue
+        path = Path(secret_path)
+        if not path.is_absolute() or path.is_symlink() or not path.is_file() or path.stat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH):
+            raise ValueError(f"{label} file must be absolute, regular and read-only.")
         token = path.read_text(encoding="utf-8").strip()
         if not token:
-            raise ValueError("Todoist token file is empty.")
-        environment["HOME_MCP_TODOIST_TOKEN"] = token
+            raise ValueError(f"{label} file is empty.")
+        environment[destination] = token
     return environment
 
 
@@ -168,6 +174,16 @@ class StdioMcpClient:
 
     async def ping(self) -> None:
         await self._request("ping")
+
+    async def task_request(self, method: str, arguments: dict[str, Any], context_envelope: str) -> dict[str, Any]:
+        if method not in {"home/tasks/list", "home/tasks/options", "home/proposals/create", "home/proposals/preview", "home/proposals/status"}:
+            raise McpError("Unsupported family task method.")
+        if "_meta" in arguments:
+            raise McpError("Task arguments cannot supply security metadata.")
+        result = await self._request(method, {**arguments, **self._metadata_params(context_envelope)})
+        if not isinstance(result, dict) or result.get("isError") is True:
+            raise McpError("Family task request failed.")
+        return result
 
     @staticmethod
     def _metadata_params(

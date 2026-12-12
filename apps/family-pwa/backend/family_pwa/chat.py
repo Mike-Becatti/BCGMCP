@@ -127,9 +127,33 @@ class ChatService:
         tools, catalog = await self._tools_for(actor)
         return await self._run_loop(actor, conversation_id, input_items, tools, catalog)
 
-    async def confirm(self, actor: Actor, action_id: str) -> ChatResult:
+    async def confirm(self, actor: Actor, action_id: str, binding_sha256: str | None = None) -> ChatResult:
         action = self._database.pending_action(action_id, actor.subject_id)
         self._validate_pending(actor, action)
+        if action.continuation.get('prepared') is True:
+            from .tasks import TaskActions
+            if binding_sha256 is None or binding_sha256 != action.continuation['preview']['binding_sha256']:
+                raise ActionConflict('Confirm the exact canonical review binding.')
+            try:
+                self._database.submit_action(action.id, actor.subject_id)
+            except RuntimeError as exc:
+                raise ActionConflict('This chat action was already submitted.') from exc
+            try:
+                result = await TaskActions(self._database, self._mcp, self._security).confirm(actor, action.id, binding_sha256)
+            except ToolOutcomeAmbiguous:
+                self._finish_local_outcome(action.id, 'ambiguous', {'reason': 'prepared_outcome_unknown'})
+                raise
+            except Exception:
+                self._finish_local_outcome(action.id, 'failed', {'reason': 'prepared_confirmation_failed'})
+                raise
+            state = result['state']
+            local = {'succeeded': 'executed', 'failed_before_effect': 'failed', 'cancelled': 'rejected', 'expired': 'expired'}.get(state, 'ambiguous')
+            # Submitted local rows use outcome states; canonical claim is still
+            # exclusively inside the MCP dispatcher.
+            self._finish_local_outcome(action.id, local if local in {'executed', 'failed', 'ambiguous'} else 'failed', {'canonical_state': state})
+            message = 'The confirmed change succeeded.' if state == 'succeeded' else 'The change did not complete. Check the task action status before making another change.'
+            self._database.add_message(action.conversation_id, 'assistant', message)
+            return ChatResult(action.conversation_id, message)
         if datetime.fromisoformat(action.expires_at) <= datetime.now(timezone.utc):
             await self._security.cancel_proposal(actor, action.id, "expired")
             self._database.resolve_pending(action.id, "expired")
@@ -252,7 +276,11 @@ class ChatService:
     async def reject(self, actor: Actor, action_id: str) -> ChatResult:
         action = self._database.pending_action(action_id, actor.subject_id)
         self._validate_pending(actor, action)
-        await self._security.cancel_proposal(actor, action.id, "rejected")
+        if action.continuation.get('prepared') is True:
+            from .tasks import TaskActions
+            await TaskActions(self._database, self._mcp, self._security).cancel(actor, action.id)
+        else:
+            await self._security.cancel_proposal(actor, action.id, "rejected")
         self._database.resolve_pending(action.id, "rejected")
         await self._security.audit(actor, "rejection", action.id, {"tool": action.tool_name})
         message = "Okay — I did not make that change."
@@ -335,6 +363,21 @@ class ChatService:
                 raise RuntimeError("Model tool arguments must be an object.")
             input_items.extend(output)
             secured_tool = catalog[name]
+            if getattr(secured_tool.descriptor, 'requires_prepared_mutation', False) is True:
+                from .tasks import TaskActions
+                preview = await TaskActions(self._database, self._mcp, self._security).propose(actor, name, arguments)
+                action = self._database.create_pending_action(
+                    action_id=preview['proposal_id'], conversation_id=conversation_id,
+                    principal_id=actor.subject_id, tool_name=name, arguments=arguments,
+                    call_id=call_id, continuation={'prepared': True, 'preview': preview},
+                    expires_at=preview['expires_at'],
+                )
+                message = preview['preview']['summary']
+                self._database.add_message(conversation_id, 'assistant', message)
+                return ChatResult(conversation_id, message, {
+                    'id': action.id, 'tool_name': name, 'expires_at': action.expires_at,
+                    'canonical_preview': preview['preview'], 'binding_sha256': preview['binding_sha256'],
+                })
             try:
                 self._security.authorize_tool(actor, secured_tool, arguments)
             except PermissionError:

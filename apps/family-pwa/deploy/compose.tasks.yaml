@@ -1,0 +1,29 @@
+# Reviewed feature overlay only, after authenticated schema/policy rehearsal.
+# Combine with login + chat-readonly (app) or delivery + delivery-auto (mail).
+# Never broad-up the merged project; select the four affected services explicitly.
+name: home-family-pwa
+services:
+  app:
+    image: "${HOME_PWA_TASKS_IMAGE:?set the reviewed immutable feature image ID}"
+    environment:
+      HOME_PWA_MODE: chat
+      HOME_PWA_TOOL_ACCESS: canonical
+      HOME_MCP_TODOIST_ACCESS: read-write
+      HOME_MCP_TRELLO_ACCESS: read-write
+      HOME_MCP_TRELLO_BOARD_SHORT_LINK: "${HOME_MCP_TRELLO_BOARD_ID:?set verified full locked board ID}"
+      HOME_MCP_TRELLO_API_KEY_FILE: /run/secrets/trello_api_key
+      HOME_MCP_TRELLO_TOKEN_FILE: /run/secrets/trello_api_token
+      HOME_MCP_TRELLO_TIMEOUT_SECONDS: "10"
+    secrets: [trello_api_key, trello_api_token]
+  ingress-proxy:
+    image: "${HOME_PWA_TASKS_IMAGE:?set the reviewed immutable feature image ID}"
+    command: [python, -m, family_pwa.ingress_proxy]
+  email-worker:
+    image: "${HOME_PWA_TASKS_IMAGE:?set the reviewed immutable feature image ID}"
+  delivery-reconciler:
+    image: "${HOME_PWA_TASKS_IMAGE:?set the reviewed immutable feature image ID}"
+secrets:
+  trello_api_key:
+    file: ../config/trello_api_key.txt
+  trello_api_token:
+    file: ../config/trello_api_token.txt

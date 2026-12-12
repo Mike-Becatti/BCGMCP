@@ -8,7 +8,7 @@ from typing import Any, AsyncIterator
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .chat import (
     ActionConflict,
@@ -20,9 +20,10 @@ from .chat import (
 )
 from .config import Settings
 from .database import Database
-from .mcp import StdioMcpClient
+from .mcp import McpError, StdioMcpClient
 from .publication import apply_active_publication
 from .security import Actor, SecurityGateway, load_security_gateway, require_csrf_header
+from .tasks import TaskActions
 
 
 class ChatRequest(BaseModel):
@@ -43,6 +44,22 @@ class LoginRequest(BaseModel):
 class LoginVerifyRequest(BaseModel):
     challenge_id: str = Field(min_length=1, max_length=128)
     code: str = Field(min_length=1, max_length=32)
+
+
+class TaskProposalRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    tool_name: str = Field(min_length=1, max_length=128)
+    arguments: dict[str, Any]
+
+
+class TaskConfirmationRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    binding_sha256: str = Field(pattern=r'^[a-f0-9]{64}$')
+
+
+class ChatConfirmationRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    binding_sha256: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
 
 
 def create_app(
@@ -145,6 +162,12 @@ def create_app(
         if settings.mode == "login-only":
             raise HTTPException(status_code=503, detail="Chat and tools are disabled for this login test.")
 
+    def task_service(*, write: bool = False, connector: str | None = None) -> TaskActions:
+        require_chat_enabled()
+        if settings.tool_access == 'todoist-view-only' and (write or connector == 'trello'):
+            raise HTTPException(status_code=403, detail='This deployment permits routine reads only.')
+        return TaskActions(database, mcp, security)
+
     def identity_response(actor: Actor) -> dict[str, Any]:
         return {
             "login": actor.login, "display_name": actor.display_name, "role": actor.role,
@@ -178,6 +201,10 @@ def create_app(
     @app.exception_handler(ToolOutcomeAmbiguous)
     async def tool_ambiguous(_: Request, exc: ToolOutcomeAmbiguous) -> JSONResponse:
         return JSONResponse(status_code=409, content={"detail": str(exc), "outcome": "ambiguous"})
+
+    @app.exception_handler(McpError)
+    async def task_unavailable(_: Request, exc: McpError) -> JSONResponse:
+        return JSONResponse(status_code=502, content={'detail': 'The task service is unavailable. No automatic retry was made.'})
 
     @app.get("/health/live")
     async def live() -> dict[str, str]:
@@ -261,15 +288,61 @@ def create_app(
         return ActionResponse(**result.__dict__)
 
     @app.post("/api/actions/{action_id}/confirm", response_model=ActionResponse, dependencies=[Depends(mutation_guard)])
-    async def confirm(action_id: str, actor: Actor = Depends(current_actor)) -> ActionResponse:
+    async def confirm(action_id: str, body: ChatConfirmationRequest, actor: Actor = Depends(current_actor)) -> ActionResponse:
         async with chat_slot():
-            result = await chat_service().confirm(actor, action_id)
+            result = await chat_service().confirm(actor, action_id, body.binding_sha256)
         return ActionResponse(**result.__dict__)
 
     @app.post("/api/actions/{action_id}/reject", response_model=ActionResponse, dependencies=[Depends(mutation_guard)])
     async def reject(action_id: str, actor: Actor = Depends(current_actor)) -> ActionResponse:
         result = await chat_service().reject(actor, action_id)
         return ActionResponse(**result.__dict__)
+
+    @app.get('/api/tasks/catalog')
+    async def task_catalog(actor: Actor = Depends(current_actor)) -> dict[str, Any]:
+        task_service()
+        tools = security.secure_catalog(actor, await mcp.list_tools(actor.context_envelope))
+        return {'operations': [
+            {'tool_name': item.name, 'label': str(item.tool.get('description', item.name))}
+            for item in tools
+            if not item.read_only and getattr(item.descriptor, 'requires_prepared_mutation', False)
+            and settings.tool_access == 'canonical'
+        ]}
+
+    @app.get('/api/tasks')
+    async def task_list(connector: str, cursor: str | None = None, actor: Actor = Depends(current_actor)) -> dict[str, Any]:
+        return await task_service(connector=connector).list(actor, connector, cursor)
+
+    @app.get('/api/tasks/options')
+    async def task_options(tool_name: str, target_id: str | None = None, actor: Actor = Depends(current_actor)) -> dict[str, Any]:
+        return await task_service(write=True).options(actor, tool_name, target_id)
+
+    @app.post('/api/task-proposals', dependencies=[Depends(mutation_guard)])
+    async def task_propose(body: TaskProposalRequest, actor: Actor = Depends(current_actor)) -> dict[str, Any]:
+        from .database import canonical_json
+        if len(canonical_json(body.arguments).encode()) > 32000:
+            raise HTTPException(status_code=413, detail='The task change is too large.')
+        return await task_service(write=True).propose(actor, body.tool_name, body.arguments)
+
+    @app.get('/api/task-proposals')
+    async def task_recent(actor: Actor = Depends(current_actor)) -> dict[str, Any]:
+        return await task_service(write=True).recent(actor)
+
+    @app.get('/api/task-proposals/{proposal_id}')
+    async def task_preview(proposal_id: str, actor: Actor = Depends(current_actor)) -> dict[str, Any]:
+        return await task_service(write=True).preview(actor, proposal_id)
+
+    @app.get('/api/task-proposals/{proposal_id}/status')
+    async def task_status(proposal_id: str, actor: Actor = Depends(current_actor)) -> dict[str, Any]:
+        return await task_service(write=True).status(actor, proposal_id)
+
+    @app.post('/api/task-proposals/{proposal_id}/confirm', dependencies=[Depends(mutation_guard)])
+    async def task_confirm(proposal_id: str, body: TaskConfirmationRequest, actor: Actor = Depends(current_actor)) -> dict[str, Any]:
+        return await task_service(write=True).confirm(actor, proposal_id, body.binding_sha256)
+
+    @app.post('/api/task-proposals/{proposal_id}/cancel', dependencies=[Depends(mutation_guard)])
+    async def task_cancel(proposal_id: str, actor: Actor = Depends(current_actor)) -> dict[str, Any]:
+        return await task_service(write=True).cancel(actor, proposal_id)
 
     static_directory = settings.static_directory
     if static_directory and static_directory.is_dir():

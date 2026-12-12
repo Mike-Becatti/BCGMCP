@@ -78,7 +78,7 @@ class SecurityStoreBootstrapTests(unittest.TestCase):
                 second = initialize_security_stores(**inputs)
 
             self.assertEqual(first, second)
-            self.assertEqual(first.canonical_schema_version, 7)
+            self.assertEqual(first.canonical_schema_version, 8)
             self.assertEqual(first.delivery_schema_version, 1)
             self.assertEqual(first.policy_version, 1)
             with closing(sqlite3.connect(inputs["canonical_database"])) as database:
@@ -111,7 +111,7 @@ class SecurityStoreBootstrapTests(unittest.TestCase):
             }
             with patch.dict(os.environ, environment, clear=True):
                 result = initialize_security_stores_from_environment()
-            self.assertEqual((result.canonical_schema_version, result.delivery_schema_version), (7, 1))
+            self.assertEqual((result.canonical_schema_version, result.delivery_schema_version), (8, 1))
 
     def test_distinct_databases_and_key_domains_are_required(self):
         with tempfile.TemporaryDirectory() as directory:

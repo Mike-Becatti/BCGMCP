@@ -282,7 +282,7 @@ class RestoreSanitationTests(unittest.TestCase):
                 now=NOW,
             )
             with closing(sqlite3.connect(canonical_path)) as connection:
-                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 7)
+                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 8)
                 self.assertEqual(
                     connection.execute(
                         "SELECT COUNT(*) FROM restore_sanitizations WHERE marker=?",

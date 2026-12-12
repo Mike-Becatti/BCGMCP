@@ -91,6 +91,12 @@ def arguments_digest(arguments: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical_arguments(arguments)).hexdigest()
 
 
+def canonical_task_digest(value: Mapping[str, Any]) -> str:
+    if not isinstance(value, Mapping):
+        raise ValueError("Task digest input must be a JSON object.")
+    return hashlib.sha256(b"bcgmcp-task-mutation-facts-v1\0" + canonical_arguments(value)).hexdigest()
+
+
 @dataclass(frozen=True, slots=True)
 class ProposalBinding:
     proposal_id: UUID

@@ -28,6 +28,16 @@ class PrincipalType(str, Enum):
     SERVICE = "service"
 
 
+class SharingScope(str, Enum):
+    PRIVATE = "private"
+    HOUSEHOLD = "household"
+
+
+class ResourceTargetKind(str, Enum):
+    EXISTING = "existing"
+    PLANNED_CREATE = "planned_create"
+
+
 class MembershipRole(str, Enum):
     SUPER_ADMIN = "super_admin"
     HOUSEHOLD_MANAGER = "household_manager"
@@ -103,6 +113,8 @@ class ResourceRef:
     owner_principal_id: UUID | None = None
     sensitivity: str = "household"
     collection_id: str | None = None
+    sharing_scope: SharingScope = SharingScope.PRIVATE
+    target_kind: ResourceTargetKind = ResourceTargetKind.EXISTING
 
     def __post_init__(self) -> None:
         if not self.resource_type.strip() or not self.resource_id.strip():
@@ -111,6 +123,8 @@ class ResourceRef:
             raise ValueError("sensitivity must be non-empty.")
         if self.collection_id is not None and not self.collection_id.strip():
             raise ValueError("collection_id must be non-empty when supplied.")
+        if not isinstance(self.sharing_scope, SharingScope) or not isinstance(self.target_kind, ResourceTargetKind):
+            raise ValueError("Resource scopes must use canonical enums.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +140,7 @@ class ToolSecurityDescriptor:
     risk_class: str = "standard"
     required_auth_freshness: timedelta | None = None
     annotations: Mapping[str, Any] = field(default_factory=dict)
+    requires_prepared_mutation: bool = False
 
     def __post_init__(self) -> None:
         values = (
@@ -142,7 +157,24 @@ class ToolSecurityDescriptor:
             raise ValueError("descriptor_version must be positive.")
         if self.required_auth_freshness is not None and self.required_auth_freshness <= timedelta(0):
             raise ValueError("required_auth_freshness must be positive.")
+        if type(self.requires_prepared_mutation) is not bool:
+            raise ValueError("requires_prepared_mutation must be boolean.")
         object.__setattr__(self, "annotations", freeze_json(self.annotations))
+
+
+def validate_target_resource_id(descriptor: ToolSecurityDescriptor, resource: ResourceRef) -> None:
+    import re
+
+    if resource.target_kind is ResourceTargetKind.PLANNED_CREATE:
+        prefix = f"new:{descriptor.operation}:"
+        if (
+            descriptor.action is not Action.CREATE
+            or not resource.resource_id.startswith(prefix)
+            or not re.fullmatch(r"[0-9a-f]{64}", resource.resource_id[len(prefix):])
+        ):
+            raise ValueError("Invalid planned-create target.")
+    elif resource.resource_id.startswith("new:"):
+        raise ValueError("Planned namespace cannot be an existing resource ID.")
 
 
 @dataclass(frozen=True, slots=True)

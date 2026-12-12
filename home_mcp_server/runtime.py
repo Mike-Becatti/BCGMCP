@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import importlib
 import inspect
@@ -22,6 +22,8 @@ from .security import (
 )
 from .todoist import TODOIST_TOOLS, TodoistClient, TodoistSettings, call_todoist_tool
 from .trello import TRELLO_TOOLS, TrelloReadClient, TrelloSettings, call_trello_tool
+from .task_rpc import TaskBrokerLike
+from .task_schemas import family_task_tools
 
 
 REQUEST_CONTEXT_META_KEY = "com.becatti.bcgmcp/request-context"
@@ -125,6 +127,7 @@ class ToolBinding:
     descriptor: Any
     handler: ToolHandler
     inventory_key: str | None = None
+    model_visible: bool = True
 
     def __post_init__(self) -> None:
         name = self.tool.get("name")
@@ -145,6 +148,7 @@ class ServerRuntime:
     bindings: Mapping[str, ToolBinding]
     registry: DescriptorRegistry
     security: FamilySecurityDependencies
+    task_broker: TaskBrokerLike | None = None
 
     def __post_init__(self) -> None:
         if self.profile is not StartupProfile.FAMILY:
@@ -173,7 +177,8 @@ class ServerRuntime:
         object.__setattr__(self, "bindings", MappingProxyType(copied))
 
     def catalog(self) -> list[dict[str, Any]]:
-        return [copy.deepcopy(dict(self.bindings[name].tool)) for name in sorted(self.bindings)]
+        return [copy.deepcopy(dict(self.bindings[name].tool)) for name in sorted(self.bindings)
+                if self.bindings[name].model_visible]
 
 
 def load_family_runtime(factory_path: str | None, database_value: str | None) -> ServerRuntime:
@@ -189,7 +194,43 @@ def load_family_runtime(factory_path: str | None, database_value: str | None) ->
     )
     if not isinstance(dependencies, FamilySecurityDependencies):
         raise ValueError("HOME_MCP_SECURITY_FACTORY returned an invalid dependency bundle.")
-    return ServerRuntime(StartupProfile.FAMILY, bindings, registry, dependencies)
+    runtime = ServerRuntime(StartupProfile.FAMILY, bindings, registry, dependencies)
+    return replace(runtime, task_broker=_create_task_broker(runtime))
+
+
+def _create_task_broker(runtime: ServerRuntime):
+    from .integrations.tasks.domain import TaskDomainAdapter
+    from .security.proposals import canonical_task_digest
+    from .task_broker import FamilyTaskBroker
+
+    factories = {}
+    for audience, settings_type, client_type in (
+        ("todoist", TodoistSettings, TodoistClient),
+        ("trello", TrelloSettings, TrelloReadClient),
+    ):
+        settings = settings_type.optional_from_env()
+        if settings is None:
+            continue
+        client = client_type(settings)
+
+        def adapter_factory(context, preflight, *, provider=audience, selected=client, config=settings):
+            registry = runtime.security.kernel.connector_directories
+            candidates = [
+                registry.for_collection(provider, collection)
+                for collection in preflight.collection_ids
+                if provider != "todoist" or collection == config.project_id
+            ]
+            candidates = [directory for directory in candidates if directory is not None]
+            if len(candidates) != 1:
+                raise ValueError("Task collection is missing or ambiguous.")
+            return TaskDomainAdapter(
+                todoist=selected if provider == "todoist" else None,
+                trello=selected if provider == "trello" else None,
+                directory=candidates[0], canonical_digest=canonical_task_digest, context=context,
+            )
+
+        factories[audience] = adapter_factory
+    return FamilyTaskBroker(runtime, factories)
 
 
 def _load_factory(value: str | None) -> Callable[..., FamilySecurityDependencies]:
@@ -225,14 +266,22 @@ def _family_bindings() -> dict[str, ToolBinding]:
         actions = {
             "trello_get_home_board_snapshot": (Action.VIEW, "trello.board.snapshot", "trello.board"),
             "trello_list_home_cards": (Action.VIEW, "trello.card.list", "trello.card"),
-            "trello_create_home_card": (Action.CREATE, "trello.card.create", "trello.board"),
-            "trello_move_home_card": (Action.UPDATE, "trello.card.move", "trello.board"),
-            "trello_create_home_checklist": (Action.CREATE, "trello.checklist.create", "trello.board"),
-            "trello_add_home_checklist_item": (Action.CREATE, "trello.checklist.item.create", "trello.board"),
-            "trello_set_home_check_item": (Action.UPDATE, "trello.checklist.item.set_state", "trello.board"),
+            "trello_create_home_card": (Action.CREATE, "trello.card.create", "trello.card"),
+            "trello_update_home_card": (Action.UPDATE, "trello.card.update", "trello.card"),
+            "trello_move_home_card": (Action.UPDATE, "trello.card.move", "trello.card"),
+            "trello_complete_home_card": (Action.COMPLETE, "trello.card.complete", "trello.card"),
+            "trello_reopen_home_card": (Action.UPDATE, "trello.card.reopen", "trello.card"),
+            "trello_assign_home_card": (Action.UPDATE, "trello.card.assign", "trello.card"),
+            "trello_reclassify_home_card": (Action.UPDATE, "trello.card.reclassify", "trello.card"),
+            "trello_create_home_checklist": (Action.CREATE, "trello.checklist.create", "trello.card"),
+            "trello_add_home_checklist_item": (Action.CREATE, "trello.checklist.item.create", "trello.card"),
+            "trello_set_home_check_item": (Action.UPDATE, "trello.checklist.item.set_state", "trello.card"),
+            "trello_update_home_check_item": (Action.UPDATE, "trello.checklist.item.update", "trello.card"),
+            "trello_complete_home_check_item": (Action.COMPLETE, "trello.checklist.item.complete", "trello.card"),
+            "trello_reopen_home_check_item": (Action.UPDATE, "trello.checklist.item.reopen", "trello.card"),
         }
         tools = [
-            tool for tool in TRELLO_TOOLS
+            tool for tool in family_task_tools("trello")
             if client.write_enabled or tool["annotations"]["readOnlyHint"]
         ]
         for tool in tools:
@@ -244,8 +293,12 @@ def _family_bindings() -> dict[str, ToolBinding]:
                 arguments: Mapping[str, Any],
                 resource_id: str = trello_settings.board_short_link,
                 target_type: str = resource_type,
+                prepared_only: bool = action is not Action.VIEW,
             ) -> ResourceRef:
                 del arguments
+                if prepared_only:
+                    return ResourceRef(context.household_id, target_type, f"collection:{resource_id}",
+                                       owner_principal_id=context.principal_id, collection_id=resource_id)
                 return ResourceRef(context.household_id, target_type, resource_id)
 
             descriptor = _descriptor(tool, action, operation, resource_type, "trello", resolve_trello)
@@ -264,13 +317,13 @@ def _family_bindings() -> dict[str, ToolBinding]:
         actions = {
             "todoist_get_daily_routines_snapshot": (Action.VIEW, "todoist.project.snapshot", "todoist.project"),
             "todoist_list_daily_routines": (Action.VIEW, "todoist.task.list", "todoist.task"),
-            "todoist_create_daily_routine": (Action.CREATE, "todoist.task.create", "todoist.project"),
-            "todoist_update_daily_routine": (Action.UPDATE, "todoist.task.update", "todoist.project"),
-            "todoist_complete_daily_routine": (Action.COMPLETE, "todoist.task.complete", "todoist.project"),
-            "todoist_reopen_daily_routine": (Action.UPDATE, "todoist.task.reopen", "todoist.project"),
+            "todoist_create_daily_routine": (Action.CREATE, "todoist.task.create", "todoist.task"),
+            "todoist_update_daily_routine": (Action.UPDATE, "todoist.task.update", "todoist.task"),
+            "todoist_complete_daily_routine": (Action.COMPLETE, "todoist.task.complete", "todoist.task"),
+            "todoist_reopen_daily_routine": (Action.UPDATE, "todoist.task.reopen", "todoist.task"),
         }
         tools = [
-            tool for tool in TODOIST_TOOLS
+            tool for tool in family_task_tools("todoist")
             if client.write_enabled or tool["annotations"]["readOnlyHint"]
         ]
         for tool in tools:
@@ -283,8 +336,12 @@ def _family_bindings() -> dict[str, ToolBinding]:
                 resource_id: str = todoist_settings.project_id,
                 target_type: str = resource_type,
                 collection_view: bool = name == "todoist_list_daily_routines",
+                prepared_only: bool = action is not Action.VIEW,
             ) -> ResourceRef:
                 del arguments
+                if prepared_only:
+                    return ResourceRef(context.household_id, target_type, f"collection:{resource_id}",
+                                       owner_principal_id=context.principal_id, collection_id=resource_id)
                 if collection_view:
                     return ResourceRef(
                         context.household_id,
@@ -304,6 +361,27 @@ def _family_bindings() -> dict[str, ToolBinding]:
                 ),
                 "tasks" if name == "todoist_list_daily_routines" else None,
             )
+    for audience, settings in (("trello", trello_settings), ("todoist", todoist_settings)):
+        if settings is None:
+            continue
+        tool = {
+            "name": f"home_{audience}_task_options", "title": "Task options",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+            "annotations": {"readOnlyHint": True},
+        }
+
+        collection = settings.project_id if audience == "todoist" else settings.board_short_link
+
+        def options_target(context, arguments, *, target_collection=collection, provider=audience):
+            return ResourceRef(context.household_id, f"{provider}.option", f"collection:{target_collection}",
+                               owner_principal_id=context.principal_id, collection_id=target_collection)
+
+        def internal_only(*args, **kwargs):
+            raise ValueError("Task options require the private broker RPC.")
+
+        descriptor = _descriptor(tool, Action.VIEW, f"{audience}.options.view",
+                                 f"{audience}.option", audience, options_target)
+        bindings[tool["name"]] = ToolBinding(tool, descriptor, internal_only, model_visible=False)
     return bindings
 
 
@@ -331,6 +409,7 @@ def _descriptor(
         connector_audience=audience,
         target_resolver=resolver,
         annotations=copy.deepcopy(tool.get("annotations", {})),
+        requires_prepared_mutation=action is not Action.VIEW,
     )
 
 
@@ -341,7 +420,29 @@ def validate_arguments(schema: Mapping[str, Any], value: Any) -> dict[str, Any]:
 
 
 def _validate_schema(schema: Mapping[str, Any], value: Any, path: str) -> None:
+    if "anyOf" in schema:
+        variants = schema["anyOf"]
+        if not isinstance(variants, list) or not variants:
+            raise ValueError("Tool schema alternatives are invalid.")
+        for variant in variants:
+            if not isinstance(variant, Mapping):
+                raise ValueError("Tool schema alternative is invalid.")
+            try:
+                _validate_schema(variant, value, path)
+                break
+            except ValueError:
+                continue
+        else:
+            raise ValueError(f"{path} has an invalid type.")
     expected = schema.get("type")
+    if isinstance(expected, list):
+        for variant in expected:
+            try:
+                _validate_schema({**schema, "type": variant}, value, path)
+                return
+            except ValueError:
+                continue
+        raise ValueError(f"{path} has an invalid type.")
     if expected == "object":
         if not isinstance(value, dict):
             raise ValueError(f"{path} must be an object.")
@@ -365,7 +466,10 @@ def _validate_schema(schema: Mapping[str, Any], value: Any, path: str) -> None:
                     raise ValueError("Tool schema property is invalid.")
                 _validate_schema(child, item, f"{path}.{key}")
         return
-    if expected == "string":
+    if expected == "null":
+        if value is not None:
+            raise ValueError(f"{path} must be null.")
+    elif expected == "string":
         if not isinstance(value, str):
             raise ValueError(f"{path} must be a string.")
     elif expected == "boolean":

@@ -4,6 +4,39 @@ Private, mobile-first family chat for the existing BCG Home MCP Server. This com
 lives entirely under `apps/family-pwa` and preserves the repository's existing stdio
 entry points.
 
+## Direct task workflows (feature development)
+
+The My routines and Home board screens browse canonical TaskView projections and
+registered operation schemas directly, without invoking OpenAI. Task visibility,
+assignment options, permitted actions and all connector effects remain authorized
+by the shared dispatcher. UI controls are advisory. The PWA does not parse provider
+payloads or infer identity from names, roles or labels.
+
+`GET /api/tasks` and `/api/tasks/options` call the private `home/tasks/*` methods
+with the opaque canonical context in reserved MCP metadata. Task changes use
+`POST /api/task-proposals`: the shared broker prepares an immutable plan and returns
+the canonical human review. Both direct UI actions and prepared chat actions render
+all review fields, including existing target/checklist/item names. Confirmation
+posts that review's binding SHA-256. Only canonical opaque evidence and the exact
+original caller intent reach `tools/call`; effective provider payloads and evidence
+never reach the browser. Flagged prepared tools never use static proposal APIs.
+
+The PWA conversation database migrates additively from schema 2 to 3 for
+`task_action_ui`, containing only owner-bound UI caches and duplicate-submission
+state. The separate canonical database owns proposal claim, execution, outcomes and
+audit. A local submitted row becomes ambiguous after restart and cannot execute
+again. Canonical status reconciles receipts, including a success whose local write
+failed; unknown outcomes are never retried automatically. Recent actions remain
+available after refreshing the page. Canonical rejection maps to local cancellation.
+
+All task APIs require the same application session and production signed ingress;
+state-changing routes also require the same-origin CSRF header. The read-only
+deployment profile refuses task write/options APIs. No generated API client is
+used: the browser's small fetch adapter is handwritten. A future feature rollout
+must back up the existing complete recovery set and rehearse canonical and PWA
+schema upgrades before replacing the clean running baseline. These source features
+are not activated by the schema-7 account-onboarding procedure.
+
 ## Security boundary
 
 - The only production user ingress is Tailscale Serve HTTPS. The sidecar forwards over
@@ -107,6 +140,37 @@ checked December 12, 2026. The input bound is serialized UTF-8 bytes, not a toke
 estimate; `max_output_tokens` is the API-enforced output and reasoning token limit.
 
 Requirements: Python 3.12+, Node.js 24+, and the existing repository dependencies.
+
+The feature security dependency closure pins `cryptography==51.0.1`, `cffi==2.1.1`
+and `pycparser==2.23`. Canonical encrypted-plan code is owned by the shared security
+package and imports crypto lazily; this PWA only supplies its installed runtime.
+No additional production key or worker secret mount is needed. The owner-only root
+installation remains governed by its separate optional extra.
+
+Regenerate the backend lock from the repository root using a **project-local**
+CPython 3.12 environment; never install into Azure CLI or system Python:
+
+```powershell
+python -m venv apps/family-pwa/backend/.venv
+apps/family-pwa/backend/.venv/Scripts/python -m pip install --require-hashes -r apps/family-pwa/backend/requirements-tools.lock
+python apps/family-pwa/deploy/lock_backend.py
+apps/family-pwa/backend/.venv/Scripts/python -m pip install --require-hashes -r apps/family-pwa/backend/requirements.lock
+apps/family-pwa/backend/.venv/Scripts/python -m pip check
+```
+
+The pinned `uv==0.13.15` generator resolves universally for Python 3.12 and includes
+distribution hashes for Windows and Linux. It preserves existing runtime versions;
+the Linux-only `uvloop==0.24.0` completes the already-declared `uvicorn[standard]`
+extra that a Windows-only resolution omitted. Generator configuration and cache
+are local; private indexes or ambient service credentials are not inherited.
+See [uv lock generation](https://docs.astral.sh/uv/pip/compile/),
+[cryptography release notes](https://cryptography.io/en/latest/changelog/) and the
+[exact release](https://pypi.org/project/cryptography/51.0.1/). On December 12, 2026,
+official release metadata showed no yanked artifacts for the three new pins and
+the OSV query returned no matches for the 32-package closure; these are dated
+checks, not a guarantee against future disclosures. The lock installs and standard
+AESGCM/HKDF synthetic checks must pass on both supported runtime platforms before
+a feature image is deployed.
 
 1. Copy `config/dev-users.example.json` to `config/dev-users.json` and replace the sample
    login. This adapter is intentionally restricted to development and test environments.

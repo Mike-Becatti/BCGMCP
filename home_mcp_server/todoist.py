@@ -219,6 +219,20 @@ class TodoistClient:
     def write_enabled(self) -> bool:
         return self._settings.access == "read-write"
 
+    def read_task_facts(self, task_id: str) -> dict[str, Any]:
+        return self._assert_task_in_project(task_id)
+
+    def read_project_facts(self) -> dict[str, Any]:
+        return self._project()
+
+    def read_label_facts(self, label_id: str) -> dict[str, Any]:
+        _todoist_id(label_id, "label_id")
+        self._project()
+        value = self._request("GET", f"/labels/{label_id}")
+        if not isinstance(value, dict) or value.get("id") != label_id or not isinstance(value.get("name"), str) or not value["name"].strip():
+            raise TodoistError("todoist.invalid_label_identity")
+        return value
+
     def project_snapshot(self) -> dict[str, Any]:
         project = self._project()
         collaborators = self._paginate(f"/projects/{self._settings.project_id}/collaborators")

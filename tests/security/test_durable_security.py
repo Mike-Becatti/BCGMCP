@@ -459,7 +459,7 @@ class DurableProposalTests(unittest.TestCase):
 
             make_store(path, config)
             with closing(sqlite3.connect(path)) as connection:
-                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 7)
+                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 8)
                 self.assertEqual(
                     connection.execute(
                         "SELECT role FROM memberships WHERE id=?", (str(member.membership_id),)
@@ -714,7 +714,7 @@ class DurableProposalTests(unittest.TestCase):
 
             make_store(path, v2)
             with closing(sqlite3.connect(path)) as connection:
-                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 7)
+                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 8)
                 self.assertEqual(
                     connection.execute(
                         """

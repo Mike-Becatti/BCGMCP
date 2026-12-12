@@ -37,6 +37,11 @@ from .models import (
 from .policy import DescriptorRegistry, PolicyEngine
 from .proposals import MutationState, ProposalError
 from .sqlite_store import SqliteSecurityStore
+from .mutation_plans import (
+    CanonicalPreparedMutation, CreatedResourceReceipt, PreflightAuthorization,
+    PreparedAuthorization, PreparedProposalLease, ProposalPreview,
+    ProposalConfirmation as PreparedConfirmation, ProposalStatus,
+)
 
 
 DISPATCHER_AUDIENCE = "home-mcp-dispatcher"
@@ -132,8 +137,73 @@ class ProposalLease:
 
 
 class SqliteProposalCoordinator:
-    def __init__(self, store: SqliteSecurityStore) -> None:
+    def __init__(self, store: SqliteSecurityStore, kernel: PolicySecurityKernel | None = None) -> None:
         self._store = store
+        self._kernel = kernel or PolicySecurityKernel(
+            store.config.descriptors, PolicyEngine(store.config.policy),
+            person_labels=store.config.person_labels, connector_directories=store.config.connector_directories,
+        )
+
+    def _prepared(self):
+        from .prepared_store import PreparedMutationService
+        return PreparedMutationService(self._store, self._kernel)
+
+    def _prepared_call(self, method: str, *args, **kwargs):
+        try:
+            return getattr(self._prepared(), method)(*args, **kwargs)
+        except (ProposalError, PermissionError):
+            context = args[0].call.context if isinstance(args[0], PreparedProposalLease) else args[0]
+            principal_id = None
+            if isinstance(context, RequestContext):
+                try:
+                    self._store.validate_context(context, now=kwargs["now"])
+                    principal_id = context.principal_id
+                except PermissionError:
+                    pass
+            # Service transaction has rolled back. Persist a generic denied event
+            # independently, never the requested ID, payload, token or exception.
+            self._store.append_auth_audit(
+                "proposal.denied", principal_id=principal_id,
+                decision_code="proposal.denied", now=kwargs["now"],
+            )
+            raise
+
+    def authorize_preflight(self, context: RequestContext, tool_name: str, intent_arguments: Mapping[str, Any], *, now: datetime) -> PreflightAuthorization:
+        return self._prepared().authorize_preflight(context, tool_name, intent_arguments, now=now)
+
+    def validate_preflight(self, context: RequestContext, token: str, tool_name: str, intent_arguments: Mapping[str, Any], *, now: datetime) -> PreflightAuthorization:
+        return self._prepared().validate_preflight(context, token, tool_name, intent_arguments, now=now)
+
+    def authorize_prepared(self, context: RequestContext, prepared: CanonicalPreparedMutation, *, now: datetime) -> PreparedAuthorization:
+        return self._prepared_call("authorize_prepared", context, prepared, now=now)
+
+    def create_prepared(self, context: RequestContext, prepared: CanonicalPreparedMutation, *, now: datetime, lifetime: timedelta = timedelta(minutes=5)) -> ProposalPreview:
+        return self._prepared_call("create_prepared", context, prepared, now=now, lifetime=lifetime)
+
+    def get_preview(self, context: RequestContext, proposal_id: UUID | str, *, now: datetime) -> ProposalPreview:
+        return self._prepared_call("get_preview", context, UUID(str(proposal_id)), now=now)
+
+    def confirm_prepared(self, context: RequestContext, proposal_id: UUID | str, expected_binding_sha256: str, *, now: datetime) -> PreparedConfirmation:
+        return self._prepared_call("confirm_prepared", context, UUID(str(proposal_id)), expected_binding_sha256, now=now)
+
+    def get_status(self, context: RequestContext, proposal_id: UUID | str, *, now: datetime) -> ProposalStatus:
+        return self._prepared_call("get_status", context, UUID(str(proposal_id)), now=now)
+
+    def cancel_prepared(self, context: RequestContext, proposal_id: UUID | str, *, now: datetime) -> ProposalStatus:
+        return self._prepared_call("cancel_prepared", context, UUID(str(proposal_id)), now=now)
+
+    def load_prepared_for_dispatch(self, context: RequestContext, evidence: str, tool_name: str, intent_arguments: Mapping[str, Any], *, now: datetime) -> CanonicalPreparedMutation:
+        return self._prepared_call("load_prepared_for_dispatch", context, evidence, tool_name, intent_arguments, now=now)
+
+    def claim_prepared(self, context: RequestContext, evidence: str, current_prepared: CanonicalPreparedMutation, *, now: datetime) -> PreparedProposalLease:
+        return self._prepared_call("claim_prepared", context, evidence, current_prepared, now=now)
+
+    def validate_before_effect(self, context: RequestContext, lease: PreparedProposalLease,
+                               current_prepared: CanonicalPreparedMutation, *, now: datetime) -> None:
+        return self._prepared_call("validate_before_effect", context, lease, current_prepared, now=now)
+
+    def record_prepared_outcome(self, lease: PreparedProposalLease, state: MutationState, *, now: datetime, created_resources: tuple[CreatedResourceReceipt, ...] = ()) -> str:
+        return self._prepared_call("record_prepared_outcome", lease, state, now=now, created_resources=created_resources)
 
     def claim(self, evidence: str, call: AuthorizedToolCall, *, now: datetime) -> ProposalLease:
         proposal_id = self._store.claim_for_dispatch(
@@ -148,7 +218,10 @@ class SqliteProposalCoordinator:
         self._audit(ProposalLease(proposal_id, call), MutationState.CLAIMED, now)
         return ProposalLease(proposal_id, call)
 
-    def mark_executing(self, lease: object, *, now: datetime) -> None:
+    def mark_executing(self, lease: object, *, now: datetime, current_prepared=None) -> None:
+        from .mutation_plans import PreparedProposalLease
+        if isinstance(lease, PreparedProposalLease):
+            return self._prepared_call("mark_executing", lease, now=now, current_prepared=current_prepared)
         selected = _lease(lease)
         self._store.mark_executing(selected.proposal_id, now=now)
         self._audit(selected, MutationState.EXECUTING, now)
@@ -160,6 +233,9 @@ class SqliteProposalCoordinator:
         *,
         now: datetime,
     ) -> str:
+        from .mutation_plans import PreparedProposalLease
+        if isinstance(lease, PreparedProposalLease):
+            raise ProposalError("proposal.prepared_outcome_required")
         selected = _lease(lease)
         state = (
             MutationState.AMBIGUOUS_AFTER_DISPATCH
@@ -171,11 +247,19 @@ class SqliteProposalCoordinator:
         return state.value
 
     def mark_failed_before_effect(self, lease: object, *, now: datetime) -> None:
+        from .mutation_plans import PreparedProposalLease
+        if isinstance(lease, PreparedProposalLease):
+            self.record_prepared_outcome(lease, MutationState.FAILED_BEFORE_EFFECT, now=now)
+            return
         selected = _lease(lease)
         self._store.fail_before_effect(selected.proposal_id, now=now)
         self._audit(selected, MutationState.FAILED_BEFORE_EFFECT, now)
 
     def mark_ambiguous_after_dispatch(self, lease: object, *, now: datetime) -> None:
+        from .mutation_plans import PreparedProposalLease
+        if isinstance(lease, PreparedProposalLease):
+            self.record_prepared_outcome(lease, MutationState.AMBIGUOUS_AFTER_DISPATCH, now=now)
+            return
         selected = _lease(lease)
         self._store.finish_proposal(
             selected.proposal_id, MutationState.AMBIGUOUS_AFTER_DISPATCH, now=now
@@ -224,6 +308,19 @@ class CanonicalPwaSecurityGateway:
         self._ingress_verifier = ingress_verifier
         self._ingress_cache_marker = object()
         self._context_ttl = context_ttl
+        self._proposals = SqliteProposalCoordinator(store, kernel)
+
+    async def preview_prepared(self, actor, proposal_id: str):
+        return self._proposals.get_preview(self._actor_context(actor), proposal_id, now=datetime.now(timezone.utc))
+
+    async def status_prepared(self, actor, proposal_id: str):
+        return self._proposals.get_status(self._actor_context(actor), proposal_id, now=datetime.now(timezone.utc))
+
+    async def confirm_prepared(self, actor, proposal_id: str, expected_binding_sha256: str):
+        return self._proposals.confirm_prepared(self._actor_context(actor), proposal_id, expected_binding_sha256, now=datetime.now(timezone.utc))
+
+    async def cancel_prepared(self, actor, proposal_id: str):
+        return self._proposals.cancel_prepared(self._actor_context(actor), proposal_id, now=datetime.now(timezone.utc))
 
     def verify_ingress(self, request: Any) -> VerifiedIngressIdentity:
         now = datetime.now(timezone.utc)
@@ -459,6 +556,15 @@ class CanonicalPwaSecurityGateway:
             descriptor = self._kernel.registry.get(name)
             if descriptor is None:
                 continue
+            if descriptor.requires_prepared_mutation:
+                # Discovery is only permission to resolve bounded facts. It is
+                # never an AuthorizedToolCall or evidence for a write.
+                try:
+                    self._proposals.authorize_preflight(context, name, {}, now=now)
+                except (PermissionError, ProposalError, KeyError):
+                    continue
+                secured.append(SecuredTool(tool=copy.deepcopy(tool), action=descriptor.action.value, descriptor=descriptor))
+                continue
             result = self._kernel.authorize_tool(context, name, {}, now)
             self._audit_authorization(context, name, result, now)
             if result.decision.allowed:
@@ -482,6 +588,8 @@ class CanonicalPwaSecurityGateway:
         descriptor = self._kernel.registry.get(name)
         if descriptor is None or secured_tool.descriptor is not descriptor:
             raise PermissionError("Tool descriptor is missing or stale.")
+        if descriptor.requires_prepared_mutation:
+            raise ProposalError("proposal.prepared_required")
         result = self._kernel.authorize_tool(
             context, name, arguments, datetime.now(timezone.utc)
         )
@@ -498,6 +606,9 @@ class CanonicalPwaSecurityGateway:
     ) -> Any:
         context = self._actor_context(actor)
         now = datetime.now(timezone.utc)
+        descriptor = self._kernel.registry.require(secured_tool.name)
+        if descriptor.requires_prepared_mutation:
+            raise ProposalError("proposal.prepared_required")
         result = self._kernel.authorize_tool(context, secured_tool.name, arguments, now)
         if not result.decision.allowed or result.authorized_call is None:
             raise PermissionError("Proposal is not authorized.")
@@ -629,6 +740,7 @@ def create_mcp_security_runtime(
         config.members,
         registry,
         config.person_labels,
+        config.connector_directories,
     )
     store = SqliteSecurityStore(
         database_path,
@@ -639,7 +751,8 @@ def create_mcp_security_runtime(
     )
     codec = HmacContextEnvelopeCodec(key)
     kernel = PolicySecurityKernel(
-        registry, PolicyEngine(config.policy), person_labels=config.person_labels
+        registry, PolicyEngine(config.policy), person_labels=config.person_labels,
+        connector_directories=config.connector_directories,
     )
     from home_mcp_server.runtime import FamilySecurityDependencies
 
@@ -647,7 +760,7 @@ def create_mcp_security_runtime(
         DurableContextVerifier(codec, store),
         kernel,
         SqliteAuditAdapter(store, registry),
-        SqliteProposalCoordinator(store),
+        SqliteProposalCoordinator(store, kernel),
     )
 
 
@@ -686,7 +799,8 @@ def create_pwa_security_gateway(settings: Any) -> CanonicalPwaSecurityGateway:
     )
     codec = HmacContextEnvelopeCodec(key)
     kernel = PolicySecurityKernel(
-        config.descriptors, PolicyEngine(config.policy), person_labels=config.person_labels
+        config.descriptors, PolicyEngine(config.policy), person_labels=config.person_labels,
+        connector_directories=config.connector_directories,
     )
     delivery_store = SqliteEmailDeliveryStore(delivery_path, delivery_key)
     ingress_verifier = create_pwa_ingress_verifier(
@@ -789,6 +903,7 @@ def _validate_registry(
             "risk_class",
             "resource_type",
             "connector_audience",
+            "requires_prepared_mutation",
         )
         if any(getattr(expected, field) != getattr(actual, field) for field in fields):
             raise ValueError(f"Runtime descriptor mismatch for {name}.")

@@ -71,12 +71,14 @@ class MigrationTests(unittest.TestCase):
             "restore_sanitizations",
             "ingress_assertion_nonces",
             "policy_person_labels",
+            "policy_connector_directories",
+            "prepared_mutation_plans",
         }
         self.assertTrue(required.issubset(tables))
-        self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 7)
+        self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 8)
         self.assertEqual(
             [row[0] for row in connection.execute("SELECT version FROM security_schema_versions ORDER BY version")],
-            [1, 2, 3, 4, 5, 6, 7],
+            [1, 2, 3, 4, 5, 6, 7, 8],
         )
         self.assertEqual(connection.execute("PRAGMA foreign_keys").fetchone()[0], 1)
         role_pk = [

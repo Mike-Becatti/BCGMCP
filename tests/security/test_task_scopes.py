@@ -180,7 +180,7 @@ class TaskScopeTests(unittest.TestCase):
             second = make_store(path, changed)
             make_store(path, changed)
             with closing(sqlite3.connect(path)) as database:
-                self.assertEqual(database.execute("PRAGMA user_version").fetchone()[0], 7)
+                self.assertEqual(database.execute("PRAGMA user_version").fetchone()[0], 8)
                 self.assertEqual(database.execute("PRAGMA foreign_key_check").fetchall(), [])
                 self.assertEqual(database.execute("SELECT COUNT(*) FROM policy_person_labels").fetchone()[0], 2)
                 self.assertEqual(database.execute("SELECT ownership_scope,collection_id FROM role_permissions WHERE policy_version=2").fetchone(), ("self", "locked-project"))
