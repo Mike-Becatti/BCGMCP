@@ -7,10 +7,10 @@
         "-ExecutionPolicy",
         "Bypass",
         "-File",
-        "C:\\Users\\mbeca\\Documents\\ChatGPT\\Home MCP Server\\run.ps1"
+        "C:\\path\\to\\BCGMCP\\run.ps1"
       ],
       "env": {
-        "HOME_MCP_YNAB_BACKEND": "local-api",
+        "HOME_MCP_YNAB_BACKEND": "direct",
         "HOME_MCP_YNAB_ACCESS": "read-only"
       }
     }

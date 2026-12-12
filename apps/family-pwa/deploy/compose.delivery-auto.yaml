@@ -1,0 +1,37 @@
+# Overlay compose.delivery.yaml for ordinary automatic approved-user login mail.
+# This starts only isolated delivery/reconciliation; never the chat/ingress stack.
+name: home-family-pwa
+services:
+  email-worker:
+    image: home-family-pwa-chat-readonly:local
+    command: [python, -m, family_pwa.verified_start, email-worker]
+    restart: unless-stopped
+    environment:
+      HOME_MCP_SECURITY_EMAIL_WORKER_CONCURRENCY: "1"
+      HOME_MCP_SECURITY_EMAIL_WORKER_POLL_SECONDS: "1"
+      HOME_MCP_SECURITY_EMAIL_WORKER_STALE_SECONDS: "120"
+    healthcheck:
+      disable: false
+      test: [CMD, python, -m, family_pwa.verified_start, verify, email-worker]
+      interval: 10s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+  delivery-reconciler:
+    image: home-family-pwa-chat-readonly:local
+    command: [python, -m, family_pwa.verified_start, delivery-reconciler]
+    restart: unless-stopped
+    environment:
+      HOME_MCP_SECURITY_DELIVERY_RECONCILER_POLL_SECONDS: "1"
+    healthcheck:
+      disable: false
+      test: [CMD, python, -m, family_pwa.verified_start, verify, delivery-reconciler]
+      interval: 10s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+secrets:
+  # The base alias is retained; its content is now the permanent two-user
+  # canonical recipient directory, not a per-action single-recipient file.
+  first-login-recipient:
+    file: ../config/home-mcp-delivery-recipients.json

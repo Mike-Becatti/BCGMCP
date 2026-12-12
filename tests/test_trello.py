@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+from io import BytesIO
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
 from home_mcp_server.trello import TrelloReadClient, TrelloSettings, call_trello_tool
 
@@ -26,7 +28,7 @@ class TrelloReadClientTests(unittest.TestCase):
         self.settings = TrelloSettings(
             api_key="syntheticKey",
             token="syntheticToken",
-            board_short_link="lw7IDvXF",
+            board_short_link="SyntheticBoard",
             timeout_seconds=2,
             access="read-write",
         )
@@ -35,8 +37,8 @@ class TrelloReadClientTests(unittest.TestCase):
     def test_snapshot_uses_fixed_get_routes_and_authorization_header(self):
         payloads = [
             {"id": "board-1", "name": "Home"},
-            [{"id": "list-1", "name": "Mike"}],
-            [{"id": "member-1", "fullName": "Mike"}],
+            [{"id": "list-1", "name": "PersonAlpha"}],
+            [{"id": "member-1", "fullName": "PersonAlpha"}],
         ]
         requests = []
 
@@ -48,12 +50,12 @@ class TrelloReadClientTests(unittest.TestCase):
             result = self.client.board_snapshot()
 
         self.assertEqual(result["board"]["name"], "Home")
-        self.assertEqual(result["columns"][0]["name"], "Mike")
+        self.assertEqual(result["columns"][0]["name"], "PersonAlpha")
         self.assertEqual(len(requests), 3)
         for request, timeout in requests:
             self.assertEqual(request.method, "GET")
             self.assertEqual(timeout, 2)
-            self.assertTrue(request.full_url.startswith("https://api.trello.com/1/boards/lw7IDvXF"))
+            self.assertTrue(request.full_url.startswith("https://api.trello.com/1/boards/SyntheticBoard"))
             self.assertNotIn("syntheticKey", request.full_url)
             self.assertNotIn("syntheticToken", request.full_url)
             self.assertIn("oauth_consumer_key=\"syntheticKey\"", request.get_header("Authorization"))
@@ -75,7 +77,7 @@ class TrelloReadClientTests(unittest.TestCase):
 
     def test_invalid_configuration_is_rejected(self):
         with self.assertRaises(ValueError):
-            TrelloSettings("key\r\nInjected", "token", "lw7IDvXF").validate()
+            TrelloSettings("key\r\nInjected", "token", "SyntheticBoard").validate()
         with self.assertRaises(ValueError):
             TrelloSettings("key", "token", "../other-board").validate()
 
@@ -118,7 +120,7 @@ class TrelloReadClientTests(unittest.TestCase):
 
     def test_read_only_configuration_rejects_writes_before_network(self):
         client = TrelloReadClient(
-            TrelloSettings("syntheticKey", "syntheticToken", "lw7IDvXF", 2, "read-only")
+            TrelloSettings("syntheticKey", "syntheticToken", "SyntheticBoard", 2, "read-only")
         )
         with patch("home_mcp_server.trello.urlopen") as mocked:
             result = call_trello_tool(
@@ -128,6 +130,84 @@ class TrelloReadClientTests(unittest.TestCase):
             )
         self.assertTrue(result["isError"])
         mocked.assert_not_called()
+
+    def test_set_check_item_rejects_item_not_on_card_before_put(self):
+        payloads = [
+            {"id": "card12345678", "idBoard": "board12345678"},
+            {"id": "board12345678"},
+            {"id": "otheritem123"},
+        ]
+        requests = []
+
+        def fake_urlopen(request, timeout):
+            requests.append(request)
+            return FakeResponse(payloads[len(requests) - 1])
+
+        with patch("home_mcp_server.trello.urlopen", side_effect=fake_urlopen):
+            result = call_trello_tool(
+                self.client,
+                "trello_set_home_check_item",
+                {
+                    "card_id": "card12345678",
+                    "check_item_id": "checkitem123",
+                    "checked": True,
+                },
+            )
+
+        self.assertTrue(result["isError"])
+        self.assertEqual(result["content"][0]["text"], "trello.scope_mismatch reason=check_item_card")
+        self.assertEqual([request.method for request in requests], ["GET", "GET", "GET"])
+
+    def test_set_check_item_verifies_item_before_put(self):
+        payloads = [
+            {"id": "card12345678", "idBoard": "board12345678"},
+            {"id": "board12345678"},
+            {"id": "checkitem123"},
+            {"id": "checkitem123", "state": "complete"},
+        ]
+        requests = []
+
+        def fake_urlopen(request, timeout):
+            requests.append(request)
+            return FakeResponse(payloads[len(requests) - 1])
+
+        with patch("home_mcp_server.trello.urlopen", side_effect=fake_urlopen):
+            result = call_trello_tool(
+                self.client,
+                "trello_set_home_check_item",
+                {
+                    "card_id": "card12345678",
+                    "check_item_id": "checkitem123",
+                    "checked": True,
+                },
+            )
+
+        self.assertFalse(result["isError"])
+        self.assertEqual([request.method for request in requests], ["GET", "GET", "GET", "PUT"])
+
+    def test_http_and_url_errors_are_redacted(self):
+        raw_body = b'<html>token=syntheticToken&name=Private Person</html>'
+        http_error = HTTPError(
+            "https://api.trello.com/private?token=syntheticToken",
+            401,
+            "private upstream message",
+            None,
+            BytesIO(raw_body),
+        )
+        with patch("home_mcp_server.trello.urlopen", side_effect=http_error):
+            result = call_trello_tool(self.client, "trello_get_home_board_snapshot", {})
+
+        message = result["content"][0]["text"]
+        self.assertEqual(message, "trello.upstream_http_error status=401")
+        for secret in ("syntheticToken", "Private Person", "<html>", "private upstream"):
+            self.assertNotIn(secret, message)
+
+        with patch(
+            "home_mcp_server.trello.urlopen",
+            side_effect=URLError("https://private.invalid/?token=syntheticToken Private Person"),
+        ):
+            result = call_trello_tool(self.client, "trello_get_home_board_snapshot", {})
+        self.assertEqual(result["content"][0]["text"], "trello.upstream_unavailable")
 
 
 if __name__ == "__main__":

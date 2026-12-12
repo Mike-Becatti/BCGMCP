@@ -1,0 +1,393 @@
+"""Fail-closed shared runtime for authenticated family MCP dispatch."""
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass
+from datetime import datetime
+import importlib
+import inspect
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Callable, Mapping, Protocol
+
+from .security import (
+    Action,
+    AuthorizedToolCall,
+    DescriptorRegistry,
+    RequestContext,
+    ResourceRef,
+    StartupProfile,
+    ToolAuthorizationResult,
+    ToolSecurityDescriptor,
+)
+from .todoist import TODOIST_TOOLS, TodoistClient, TodoistSettings, call_todoist_tool
+from .trello import TRELLO_TOOLS, TrelloReadClient, TrelloSettings, call_trello_tool
+
+
+REQUEST_CONTEXT_META_KEY = "com.becatti.bcgmcp/request-context"
+PROPOSAL_META_KEY = "com.becatti.bcgmcp/proposal"
+DISPATCHER_AUDIENCE = "home-mcp-dispatcher"
+
+
+class ContextVerifierLike(Protocol):
+    def verify(
+        self,
+        envelope: str,
+        *,
+        expected_profile: StartupProfile,
+        audience: str,
+        now: datetime,
+    ) -> RequestContext: ...
+
+
+class SecurityKernelLike(Protocol):
+    registry: DescriptorRegistry
+
+    def authorize_tool(
+        self,
+        context: RequestContext | None,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        now: datetime,
+    ) -> ToolAuthorizationResult: ...
+
+    def list_authorized_resources(
+        self,
+        context: RequestContext | None,
+        tool_name: str,
+        resources: tuple[ResourceRef, ...],
+        now: datetime,
+    ) -> tuple[ResourceRef, ...]: ...
+
+
+class SecurityAuditLike(Protocol):
+    """Security-owned adapter that persists redacted canonical audit events."""
+
+    def record_authorization(
+        self,
+        context: RequestContext,
+        tool_name: str,
+        result: ToolAuthorizationResult,
+        *,
+        now: datetime,
+    ) -> None: ...
+
+    def record_outcome(
+        self,
+        call: AuthorizedToolCall,
+        result: Mapping[str, Any] | None,
+        outcome: str,
+        *,
+        now: datetime,
+    ) -> None: ...
+
+
+class ProposalCoordinatorLike(Protocol):
+    """Security-owned durable proposal claim and outcome state machine."""
+
+    def claim(
+        self,
+        evidence: str,
+        call: AuthorizedToolCall,
+        *,
+        now: datetime,
+    ) -> object: ...
+
+    def mark_executing(self, lease: object, *, now: datetime) -> None: ...
+
+    def record_result(
+        self,
+        lease: object,
+        result: Mapping[str, Any],
+        *,
+        now: datetime,
+    ) -> str: ...
+
+    def mark_ambiguous_after_dispatch(self, lease: object, *, now: datetime) -> None: ...
+
+    def mark_failed_before_effect(self, lease: object, *, now: datetime) -> None: ...
+
+
+@dataclass(frozen=True)
+class FamilySecurityDependencies:
+    verifier: ContextVerifierLike
+    kernel: SecurityKernelLike
+    audit: SecurityAuditLike
+    proposals: ProposalCoordinatorLike
+
+
+ToolHandler = Callable[[AuthorizedToolCall], dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class ToolBinding:
+    tool: Mapping[str, Any]
+    descriptor: Any
+    handler: ToolHandler
+    inventory_key: str | None = None
+
+    def __post_init__(self) -> None:
+        name = self.tool.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError("A tool binding requires a named MCP tool.")
+        if getattr(self.descriptor, "tool_name", None) != name:
+            raise ValueError(f"Tool descriptor mismatch for {name}.")
+        operation = getattr(self.descriptor, "operation", None)
+        if not isinstance(operation, str) or not operation.strip():
+            raise ValueError(f"Tool descriptor operation is missing for {name}.")
+        if self.inventory_key is not None and not self.inventory_key.strip():
+            raise ValueError(f"Inventory key is invalid for {name}.")
+
+
+@dataclass(frozen=True)
+class ServerRuntime:
+    profile: StartupProfile
+    bindings: Mapping[str, ToolBinding]
+    registry: DescriptorRegistry
+    security: FamilySecurityDependencies
+
+    def __post_init__(self) -> None:
+        if self.profile is not StartupProfile.FAMILY:
+            raise ValueError("The secured shared runtime is family-only.")
+        copied = dict(self.bindings)
+        if any(name != binding.tool["name"] for name, binding in copied.items()):
+            raise ValueError("Runtime binding names are inconsistent.")
+        if any(name.lower().startswith("ynab_") for name in copied):
+            raise ValueError("The family runtime cannot register YNAB tools.")
+        descriptors = self.registry.list()
+        if {descriptor.tool_name for descriptor in descriptors} != set(copied):
+            raise ValueError("Every family tool requires exactly one registered descriptor.")
+        for descriptor in descriptors:
+            audience = str(getattr(descriptor, "connector_audience", "")).lower()
+            operation = getattr(descriptor, "operation", None)
+            if (
+                not isinstance(operation, str)
+                or not operation.strip()
+                or audience == "ynab"
+                or audience.endswith(".ynab")
+                or audience.endswith(":ynab")
+            ):
+                raise ValueError("The family descriptor registry is invalid.")
+        if self.security.kernel.registry is not self.registry:
+            raise ValueError("The security kernel must use the server-owned descriptor registry.")
+        object.__setattr__(self, "bindings", MappingProxyType(copied))
+
+    def catalog(self) -> list[dict[str, Any]]:
+        return [copy.deepcopy(dict(self.bindings[name].tool)) for name in sorted(self.bindings)]
+
+
+def load_family_runtime(factory_path: str | None, database_value: str | None) -> ServerRuntime:
+    """Load production family dependencies without any development fallback."""
+    factory = _load_factory(factory_path)
+    database_path = _security_database(database_value)
+    bindings = _family_bindings()
+    registry = DescriptorRegistry(binding.descriptor for binding in bindings.values())
+    dependencies = factory(
+        expected_profile=StartupProfile.FAMILY,
+        registry=registry,
+        database_path=database_path,
+    )
+    if not isinstance(dependencies, FamilySecurityDependencies):
+        raise ValueError("HOME_MCP_SECURITY_FACTORY returned an invalid dependency bundle.")
+    return ServerRuntime(StartupProfile.FAMILY, bindings, registry, dependencies)
+
+
+def _load_factory(value: str | None) -> Callable[..., FamilySecurityDependencies]:
+    if value is None or not value.strip():
+        raise ValueError("HOME_MCP_SECURITY_FACTORY is required for the family profile.")
+    module_name, separator, attribute = value.strip().partition(":")
+    if not separator or not module_name or not attribute:
+        raise ValueError("HOME_MCP_SECURITY_FACTORY must use module:function syntax.")
+    try:
+        factory = getattr(importlib.import_module(module_name), attribute)
+    except (ImportError, AttributeError) as exc:
+        raise ValueError("Unable to load HOME_MCP_SECURITY_FACTORY.") from exc
+    if not callable(factory):
+        raise ValueError("HOME_MCP_SECURITY_FACTORY must resolve to a callable.")
+    return factory
+
+
+def _security_database(value: str | None) -> Path:
+    if value is None or not value.strip():
+        raise ValueError("HOME_MCP_SECURITY_DATABASE is required for the family profile.")
+    path = Path(value.strip())
+    if not path.is_absolute():
+        raise ValueError("HOME_MCP_SECURITY_DATABASE must be an absolute path.")
+    return path
+
+
+def _family_bindings() -> dict[str, ToolBinding]:
+    """Construct only configured non-financial connectors after the profile gate."""
+    bindings: dict[str, ToolBinding] = {}
+    trello_settings = TrelloSettings.optional_from_env()
+    if trello_settings is not None:
+        client = TrelloReadClient(trello_settings)
+        actions = {
+            "trello_get_home_board_snapshot": (Action.VIEW, "trello.board.snapshot", "trello.board"),
+            "trello_list_home_cards": (Action.VIEW, "trello.card.list", "trello.card"),
+            "trello_create_home_card": (Action.CREATE, "trello.card.create", "trello.board"),
+            "trello_move_home_card": (Action.UPDATE, "trello.card.move", "trello.board"),
+            "trello_create_home_checklist": (Action.CREATE, "trello.checklist.create", "trello.board"),
+            "trello_add_home_checklist_item": (Action.CREATE, "trello.checklist.item.create", "trello.board"),
+            "trello_set_home_check_item": (Action.UPDATE, "trello.checklist.item.set_state", "trello.board"),
+        }
+        tools = [
+            tool for tool in TRELLO_TOOLS
+            if client.write_enabled or tool["annotations"]["readOnlyHint"]
+        ]
+        for tool in tools:
+            name = tool["name"]
+            action, operation, resource_type = actions[name]
+
+            def resolve_trello(
+                context: RequestContext,
+                arguments: Mapping[str, Any],
+                resource_id: str = trello_settings.board_short_link,
+                target_type: str = resource_type,
+            ) -> ResourceRef:
+                del arguments
+                return ResourceRef(context.household_id, target_type, resource_id)
+
+            descriptor = _descriptor(tool, action, operation, resource_type, "trello", resolve_trello)
+            bindings[name] = ToolBinding(
+                copy.deepcopy(tool),
+                descriptor,
+                lambda call, selected=client: call_trello_tool(
+                    selected, call.descriptor.tool_name, dict(call.arguments)
+                ),
+                "cards" if name == "trello_list_home_cards" else None,
+            )
+
+    todoist_settings = TodoistSettings.optional_from_env()
+    if todoist_settings is not None:
+        client = TodoistClient(todoist_settings)
+        actions = {
+            "todoist_get_daily_routines_snapshot": (Action.VIEW, "todoist.project.snapshot", "todoist.project"),
+            "todoist_list_daily_routines": (Action.VIEW, "todoist.task.list", "todoist.task"),
+            "todoist_create_daily_routine": (Action.CREATE, "todoist.task.create", "todoist.project"),
+            "todoist_update_daily_routine": (Action.UPDATE, "todoist.task.update", "todoist.project"),
+            "todoist_complete_daily_routine": (Action.COMPLETE, "todoist.task.complete", "todoist.project"),
+            "todoist_reopen_daily_routine": (Action.UPDATE, "todoist.task.reopen", "todoist.project"),
+        }
+        tools = [
+            tool for tool in TODOIST_TOOLS
+            if client.write_enabled or tool["annotations"]["readOnlyHint"]
+        ]
+        for tool in tools:
+            name = tool["name"]
+            action, operation, resource_type = actions[name]
+
+            def resolve_todoist(
+                context: RequestContext,
+                arguments: Mapping[str, Any],
+                resource_id: str = todoist_settings.project_id,
+                target_type: str = resource_type,
+                collection_view: bool = name == "todoist_list_daily_routines",
+            ) -> ResourceRef:
+                del arguments
+                if collection_view:
+                    return ResourceRef(
+                        context.household_id,
+                        target_type,
+                        f"collection:{resource_id}",
+                        owner_principal_id=context.principal_id,
+                        collection_id=resource_id,
+                    )
+                return ResourceRef(context.household_id, target_type, resource_id)
+
+            descriptor = _descriptor(tool, action, operation, resource_type, "todoist", resolve_todoist)
+            bindings[name] = ToolBinding(
+                copy.deepcopy(tool),
+                descriptor,
+                lambda call, selected=client: call_todoist_tool(
+                    selected, call.descriptor.tool_name, dict(call.arguments)
+                ),
+                "tasks" if name == "todoist_list_daily_routines" else None,
+            )
+    return bindings
+
+
+def _descriptor(
+    tool: Mapping[str, Any],
+    action: Action,
+    operation: str,
+    resource_type: str,
+    audience: str,
+    resolver: Callable[[RequestContext, Mapping[str, Any]], ResourceRef],
+) -> ToolSecurityDescriptor:
+    parameters = inspect.signature(ToolSecurityDescriptor).parameters
+    if "operation" not in parameters:
+        raise ValueError(
+            "Canonical security operation support is unavailable; family startup denied."
+        )
+    name = str(tool["name"])
+    return ToolSecurityDescriptor(
+        descriptor_id=f"home-mcp.{name}",
+        descriptor_version=1,
+        tool_name=name,
+        action=action,
+        operation=operation,
+        resource_type=resource_type,
+        connector_audience=audience,
+        target_resolver=resolver,
+        annotations=copy.deepcopy(tool.get("annotations", {})),
+    )
+
+
+def validate_arguments(schema: Mapping[str, Any], value: Any) -> dict[str, Any]:
+    """Validate the closed JSON-schema subset used by the current MCP tools."""
+    _validate_schema(schema, value, "arguments")
+    return dict(value)
+
+
+def _validate_schema(schema: Mapping[str, Any], value: Any, path: str) -> None:
+    expected = schema.get("type")
+    if expected == "object":
+        if not isinstance(value, dict):
+            raise ValueError(f"{path} must be an object.")
+        properties = schema.get("properties", {})
+        if not isinstance(properties, Mapping):
+            raise ValueError("Tool schema properties are invalid.")
+        required = schema.get("required", [])
+        if not isinstance(required, list) or any(not isinstance(key, str) for key in required):
+            raise ValueError("Tool schema required fields are invalid.")
+        missing = [key for key in required if key not in value]
+        if missing:
+            raise ValueError(f"Missing required argument(s): {', '.join(sorted(missing))}")
+        if schema.get("additionalProperties") is False:
+            extras = sorted(set(value) - set(properties))
+            if extras:
+                raise ValueError(f"Unexpected argument(s): {', '.join(extras)}")
+        for key, item in value.items():
+            child = properties.get(key)
+            if child is not None:
+                if not isinstance(child, Mapping):
+                    raise ValueError("Tool schema property is invalid.")
+                _validate_schema(child, item, f"{path}.{key}")
+        return
+    if expected == "string":
+        if not isinstance(value, str):
+            raise ValueError(f"{path} must be a string.")
+    elif expected == "boolean":
+        if not isinstance(value, bool):
+            raise ValueError(f"{path} must be a boolean.")
+    elif expected == "integer":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{path} must be an integer.")
+        minimum = schema.get("minimum")
+        maximum = schema.get("maximum")
+        if minimum is not None and value < minimum or maximum is not None and value > maximum:
+            raise ValueError(f"{path} is outside the allowed range.")
+    elif expected == "array":
+        if not isinstance(value, list):
+            raise ValueError(f"{path} must be an array.")
+        item_schema = schema.get("items", {})
+        if not isinstance(item_schema, Mapping):
+            raise ValueError("Tool schema array items are invalid.")
+        for index, item in enumerate(value):
+            _validate_schema(item_schema, item, f"{path}[{index}]")
+    elif expected is not None:
+        raise ValueError(f"Unsupported tool schema type: {expected}")
+    enum = schema.get("enum")
+    if enum is not None and value not in enum:
+        raise ValueError(f"{path} is not an allowed value.")

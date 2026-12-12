@@ -1,0 +1,17 @@
+{
+  "name": "BCG Family Home",
+  "short_name": "Home",
+  "description": "Private family assistant for home routines and tasks",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f3f1e9",
+  "theme_color": "#12251f",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

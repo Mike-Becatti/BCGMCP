@@ -6,14 +6,25 @@ import os
 import re
 import sys
 from dataclasses import dataclass
-from typing import Any, TextIO
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any, Mapping, TextIO
 
-from .official_ynab import BridgeError, OfficialYnab
-from .local_gateway import local_api_key
-from .plan_scope import locked_plan_id, resolve_plan_id, plan_summary
+from .runtime import (
+    DISPATCHER_AUDIENCE,
+    PROPOSAL_META_KEY,
+    REQUEST_CONTEXT_META_KEY,
+    ServerRuntime,
+    ToolBinding,
+    load_family_runtime,
+    validate_arguments,
+)
+from .security import Action, AuthorizedToolCall, RequestContext, ResourceRef, StartupProfile
+from .security.person_labels import PersonLabelDirectory
+from .tool_errors import RpcError, ToolError
+
+if TYPE_CHECKING:
+    from .integrations.ynab.client import YnabReadClient
+    from .official_ynab import OfficialYnab
 from .trello import (
     TRELLO_TOOLS,
     TrelloReadClient,
@@ -25,6 +36,7 @@ from .todoist import (
     TodoistClient,
     TodoistSettings,
     call_todoist_tool,
+    classify_todoist_task_person_labels,
 )
 
 
@@ -40,7 +52,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "ynab_list_plans",
         "title": "List YNAB plans",
         "description": (
-            "List plans through the local ynab-local-api read proxy. "
+            "List the allowed My Budget plan through the direct YNAB read client. "
             "This tool cannot create or modify a plan."
         ),
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
@@ -50,8 +62,8 @@ TOOLS: list[dict[str, Any]] = [
         "name": "ynab_list_categories",
         "title": "List YNAB categories",
         "description": (
-            "List category groups and categories for one plan through the local "
-            "ynab-local-api read proxy. This tool cannot change categories."
+            "List category groups and categories for My Budget through the direct "
+            "YNAB read client. This tool cannot change categories."
         ),
         "inputSchema": {
             "type": "object",
@@ -95,77 +107,10 @@ TOOLS: list[dict[str, Any]] = [
 
 
 @dataclass(frozen=True)
-class Settings:
-    upstream_url: str = "http://127.0.0.1:8765"
-    local_api_key: str | None = None
-    timeout_seconds: float = 10.0
-
-    @classmethod
-    def from_env(cls) -> "Settings":
-        settings = cls(
-            upstream_url=os.getenv("YNAB_LOCAL_API_URL", "http://127.0.0.1:8765").rstrip("/"),
-            local_api_key=local_api_key(),
-            timeout_seconds=float(os.getenv("YNAB_LOCAL_API_TIMEOUT_SECONDS", "10")),
-        )
-        settings.validate()
-        return settings
-
-    def validate(self) -> None:
-        parsed = urlparse(self.upstream_url)
-        if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
-            raise ValueError("YNAB_LOCAL_API_URL must be an http loopback URL.")
-        if parsed.username or parsed.password or parsed.query or parsed.fragment:
-            raise ValueError("YNAB_LOCAL_API_URL must not contain credentials, a query, or a fragment.")
-        if self.timeout_seconds <= 0:
-            raise ValueError("YNAB_LOCAL_API_TIMEOUT_SECONDS must be greater than zero.")
-
-
-class UpstreamError(Exception):
-    pass
-
-
-@dataclass(frozen=True)
 class HomeClients:
-    ynab: "YnabReadClient"
+    ynab: "YnabReadClient | None" = None
     trello: TrelloReadClient | None = None
     todoist: TodoistClient | None = None
-
-
-class YnabReadClient:
-    """A fixed-route client for the loopback ynab-local-api GET proxy."""
-
-    def __init__(self, settings: Settings) -> None:
-        self._settings = settings
-
-    def list_plans(self) -> dict[str, Any]:
-        payload = self._get(f"/ynab/plans/{locked_plan_id()}")
-        plan = plan_summary(_data_object(payload).get("plan"))
-        return {"data": {"plans": [plan], "default_plan": plan}}
-
-    def list_categories(self, plan_id: str) -> dict[str, Any]:
-        return self._get(f"/ynab/plans/{resolve_plan_id(plan_id)}/categories")
-
-    def get_month(self, plan_id: str, month: str) -> dict[str, Any]:
-        return self._get(f"/ynab/plans/{resolve_plan_id(plan_id)}/months/{_month(month)}")
-
-    def _get(self, path: str) -> dict[str, Any]:
-        headers = {"Accept": "application/json"}
-        if self._settings.local_api_key:
-            headers["X-API-Key"] = self._settings.local_api_key
-        request = Request(f"{self._settings.upstream_url}{path}", headers=headers, method="GET")
-        try:
-            with urlopen(request, timeout=self._settings.timeout_seconds) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-        except HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise UpstreamError(f"ynab-local-api returned HTTP {exc.code}: {detail}") from exc
-        except URLError as exc:
-            raise UpstreamError(f"ynab-local-api is unavailable: {exc.reason}") from exc
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise UpstreamError("ynab-local-api returned an invalid JSON response.") from exc
-        if not isinstance(payload, dict):
-            raise UpstreamError("ynab-local-api returned a non-object JSON response.")
-        return payload
 
 
 def call_tool(client: YnabReadClient, name: str, arguments: Any) -> dict[str, Any]:
@@ -186,7 +131,7 @@ def call_tool(client: YnabReadClient, name: str, arguments: Any) -> dict[str, An
             result = _month_summary(client.get_month(plan_id, month))
         else:
             return _tool_error(f"Unknown tool: {name}")
-    except (ValueError, UpstreamError) as exc:
+    except (ValueError, ToolError) as exc:
         return _tool_error(str(exc))
 
     return {
@@ -199,7 +144,7 @@ def call_tool(client: YnabReadClient, name: str, arguments: Any) -> dict[str, An
 def serve(
     input_stream: TextIO,
     output_stream: TextIO,
-    client: HomeClients | OfficialYnab,
+    client: HomeClients | OfficialYnab | ServerRuntime,
 ) -> None:
     for line in input_stream:
         if not line.strip():
@@ -213,17 +158,24 @@ def serve(
             response = _dispatch(message, client)
         except json.JSONDecodeError:
             response = _jsonrpc_error(None, -32700, "Parse error")
+        except RpcError as exc:
+            response = _jsonrpc_error(request_id, exc.code, exc.message)
         except ValueError as exc:
             response = _jsonrpc_error(request_id, -32600, str(exc))
-        except BridgeError as exc:
-            response = _jsonrpc_error(request_id, -32603, str(exc))
+        except ToolError as exc:
+            response = _jsonrpc_error(request_id, -32603, "Internal error")
+        except Exception:
+            response = _jsonrpc_error(request_id, -32603, "Internal error")
 
         if response is not None:
             output_stream.write(json.dumps(response, separators=(",", ":")) + "\n")
             output_stream.flush()
 
 
-def _dispatch(message: dict[str, Any], client: HomeClients | OfficialYnab) -> dict[str, Any] | None:
+def _dispatch(
+    message: dict[str, Any],
+    client: HomeClients | OfficialYnab | ServerRuntime,
+) -> dict[str, Any] | None:
     if message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
         raise ValueError("Invalid JSON-RPC request.")
 
@@ -251,9 +203,13 @@ def _dispatch(message: dict[str, Any], client: HomeClients | OfficialYnab) -> di
     if method == "ping":
         return _jsonrpc_result(request_id, {})
     if method == "tools/list":
-        if isinstance(client, OfficialYnab):
+        if isinstance(client, ServerRuntime):
+            return _jsonrpc_result(request_id, {"tools": _secure_tools_list(client, params)})
+        if not isinstance(client, HomeClients):
             return _jsonrpc_result(request_id, {"tools": client.list_tools()})
-        tools = copy.deepcopy(TOOLS)
+        tools = copy.deepcopy(TOOLS) if client.ynab is not None else []
+        if tools:
+            from .integrations.ynab.scope import locked_plan_id
         for tool in tools:
             field = tool["inputSchema"]["properties"].get("plan_id")
             if field is not None:
@@ -275,12 +231,14 @@ def _dispatch(message: dict[str, Any], client: HomeClients | OfficialYnab) -> di
             tools.extend(copy.deepcopy(todoist_tools))
         return _jsonrpc_result(request_id, {"tools": tools})
     if method == "tools/call":
+        if isinstance(client, ServerRuntime):
+            return _jsonrpc_result(request_id, _secure_tool_call(client, params))
         if not isinstance(params, dict) or not isinstance(params.get("name"), str):
             return _jsonrpc_error(request_id, -32602, "tools/call requires a tool name.")
-        if isinstance(client, OfficialYnab):
+        if not isinstance(client, HomeClients):
             try:
                 result = client.call_tool(params["name"], params.get("arguments", {}))
-            except (ValueError, BridgeError) as exc:
+            except (ValueError, ToolError) as exc:
                 result = _tool_error(str(exc))
             return _jsonrpc_result(request_id, result)
         name = params["name"]
@@ -295,16 +253,342 @@ def _dispatch(message: dict[str, Any], client: HomeClients | OfficialYnab) -> di
             else:
                 result = call_todoist_tool(client.todoist, name, params.get("arguments", {}))
         else:
-            result = call_tool(client.ynab, name, params.get("arguments", {}))
+            if client.ynab is None:
+                result = _tool_error("YNAB is unavailable in the family profile.")
+            else:
+                result = call_tool(client.ynab, name, params.get("arguments", {}))
         return _jsonrpc_result(request_id, result)
     return _jsonrpc_error(request_id, -32601, f"Method not found: {method}")
+
+
+def _secure_tools_list(runtime: ServerRuntime, params: Any) -> list[dict[str, Any]]:
+    if not isinstance(params, dict) or set(params) - {"_meta"}:
+        raise RpcError(-32602, "Invalid tools/list parameters.")
+    now = datetime.now(timezone.utc)
+    context = _verified_context(runtime, params, now)
+    tools: list[dict[str, Any]] = []
+    for name in sorted(runtime.bindings):
+        binding = runtime.bindings[name]
+        _require_binding_descriptor(binding)
+        result = runtime.security.kernel.authorize_tool(context, name, {}, now)
+        try:
+            runtime.security.audit.record_authorization(context, name, result, now=now)
+        except Exception as exc:
+            raise RpcError(-32603, "Internal error") from exc
+        if result.decision.allowed:
+            tools.append(copy.deepcopy(dict(binding.tool)))
+    return tools
+
+
+def _secure_tool_call(runtime: ServerRuntime, params: Any) -> dict[str, Any]:
+    if not isinstance(params, dict) or not isinstance(params.get("name"), str):
+        raise RpcError(-32602, "tools/call requires a tool name.")
+    if set(params) - {"name", "arguments", "_meta"}:
+        raise RpcError(-32602, "Invalid tools/call parameters.")
+    now = datetime.now(timezone.utc)
+    context = _verified_context(runtime, params, now)
+    name = params["name"]
+    raw_arguments = params.get("arguments", {})
+    if not isinstance(raw_arguments, dict):
+        raise RpcError(-32602, "Tool arguments must be a JSON object.")
+    binding = runtime.bindings.get(name)
+    if binding is None:
+        result = runtime.security.kernel.authorize_tool(context, name, raw_arguments, now)
+        try:
+            runtime.security.audit.record_authorization(context, name, result, now=now)
+        except Exception as exc:
+            raise RpcError(-32603, "Internal error") from exc
+        return _tool_error("Access denied.")
+    _require_binding_descriptor(binding)
+    schema = binding.tool.get("inputSchema")
+    if not isinstance(schema, dict):
+        raise RpcError(-32603, "Internal error")
+    try:
+        arguments = validate_arguments(schema, raw_arguments)
+    except ValueError as exc:
+        raise RpcError(-32602, str(exc)) from exc
+
+    authorization = runtime.security.kernel.authorize_tool(context, name, arguments, now)
+    try:
+        runtime.security.audit.record_authorization(context, name, authorization, now=now)
+    except Exception as exc:
+        raise RpcError(-32603, "Internal error") from exc
+    call = authorization.authorized_call
+    if not authorization.decision.allowed or call is None:
+        return _tool_error("Access denied.")
+    if not _authorized_call_matches(call, binding, context):
+        return _tool_error("Access denied.")
+
+    lease: object | None = None
+    executing = False
+    if call.descriptor.action is not Action.VIEW:
+        evidence = _meta_string(params, PROPOSAL_META_KEY, required=False)
+        if evidence is None:
+            return _tool_error("Confirmation is required for this operation.")
+        try:
+            lease = runtime.security.proposals.claim(evidence, call, now=now)
+        except Exception:
+            return _tool_error("Confirmation is invalid or expired.")
+        try:
+            runtime.security.proposals.mark_executing(lease, now=now)
+            executing = True
+        except Exception:
+            try:
+                runtime.security.proposals.mark_failed_before_effect(lease, now=now)
+            except Exception:
+                pass
+            _safe_outcome_audit(runtime, call, None, "failed_before_effect", now)
+            return _tool_error("Tool execution failed before connector dispatch.")
+
+    try:
+        result = binding.handler(call)
+        if not isinstance(result, dict):
+            raise ToolError("Connector returned an invalid tool result.")
+        if binding.inventory_key is not None and result.get("isError") is not True:
+            result = _filter_inventory_result(runtime, binding, call, result, now)
+    except Exception:
+        if executing and lease is not None:
+            try:
+                runtime.security.proposals.mark_ambiguous_after_dispatch(lease, now=now)
+            except Exception:
+                pass
+            _safe_outcome_audit(runtime, call, None, "ambiguous_after_dispatch", now)
+            return _tool_error("Operation outcome is unknown; do not retry automatically.")
+        _safe_outcome_audit(runtime, call, None, "failed_before_effect", now)
+        return _tool_error("Tool execution failed.")
+
+    outcome = "succeeded" if result.get("isError") is not True else "failed_before_effect"
+    if executing and lease is not None:
+        try:
+            outcome = runtime.security.proposals.record_result(lease, result, now=now)
+        except Exception:
+            try:
+                runtime.security.proposals.mark_ambiguous_after_dispatch(lease, now=now)
+            except Exception:
+                pass
+            _safe_outcome_audit(runtime, call, result, "ambiguous_after_dispatch", now)
+            return _tool_error("Operation outcome is unknown; do not retry automatically.")
+    if not _safe_outcome_audit(runtime, call, result, outcome, now):
+        if executing:
+            return _tool_error("Operation outcome was recorded, but audit failed; do not retry.")
+        return _tool_error("Tool outcome audit failed.")
+    return result
+
+
+def _verified_context(
+    runtime: ServerRuntime,
+    params: Mapping[str, Any],
+    now: datetime,
+) -> RequestContext:
+    envelope = _meta_string(params, REQUEST_CONTEXT_META_KEY, required=True)
+    assert envelope is not None
+    try:
+        context = runtime.security.verifier.verify(
+            envelope,
+            expected_profile=StartupProfile.FAMILY,
+            audience=DISPATCHER_AUDIENCE,
+            now=now,
+        )
+    except Exception as exc:
+        raise RpcError(-32602, "Canonical request context is missing or invalid.") from exc
+    if not isinstance(context, RequestContext) or context.startup_profile is not runtime.profile:
+        raise RpcError(-32602, "Canonical request context is missing or invalid.")
+    return context
+
+
+def _meta_string(
+    params: Mapping[str, Any],
+    key: str,
+    *,
+    required: bool,
+) -> str | None:
+    metadata = params.get("_meta")
+    if not isinstance(metadata, Mapping):
+        if required:
+            raise RpcError(-32602, "Canonical request context is missing or invalid.")
+        return None
+    value = metadata.get(key)
+    if value is None and not required:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        message = (
+            "Canonical request context is missing or invalid."
+            if key == REQUEST_CONTEXT_META_KEY
+            else "Confirmation is invalid or expired."
+        )
+        raise RpcError(-32602, message)
+    return value.strip()
+
+
+def _require_binding_descriptor(binding: ToolBinding) -> None:
+    descriptor = binding.descriptor
+    operation = getattr(descriptor, "operation", None)
+    if (
+        getattr(descriptor, "tool_name", None) != binding.tool.get("name")
+        or not isinstance(operation, str)
+        or not operation.strip()
+    ):
+        raise RpcError(-32603, "Internal error")
+
+
+def _authorized_call_matches(
+    call: AuthorizedToolCall,
+    binding: ToolBinding,
+    context: RequestContext,
+) -> bool:
+    return (
+        call.context == context
+        and call.descriptor is binding.descriptor
+        and call.descriptor.tool_name == binding.tool.get("name")
+        and getattr(call.descriptor, "operation", None)
+        == getattr(binding.descriptor, "operation", None)
+        and call.decision.operation == getattr(binding.descriptor, "operation", None)
+        and call.decision.risk_class == getattr(binding.descriptor, "risk_class", None)
+    )
+
+
+def _filter_inventory_result(
+    runtime: ServerRuntime,
+    binding: ToolBinding,
+    call: AuthorizedToolCall,
+    result: Mapping[str, Any],
+    now: datetime,
+) -> dict[str, Any]:
+    if call.descriptor.tool_name == "todoist_list_daily_routines":
+        return _filter_todoist_inventory_result(runtime, call, result, now)
+    key = binding.inventory_key
+    assert key is not None
+    structured = result.get("structuredContent")
+    if not isinstance(structured, Mapping):
+        raise ToolError("Inventory connector result is missing structured content.")
+    items = structured.get(key)
+    if not isinstance(items, list):
+        raise ToolError("Inventory connector result is invalid.")
+    resources: list[Any] = []
+    item_ids: list[str] = []
+    for item in items:
+        resource_id = item.get("id") if isinstance(item, Mapping) else None
+        if not isinstance(resource_id, str) or not resource_id.strip() or resource_id in item_ids:
+            raise ToolError("Inventory connector returned an invalid stable resource ID.")
+        item_ids.append(resource_id)
+        resources.append(
+            call.resource.__class__(
+                call.context.household_id,
+                call.descriptor.resource_type,
+                resource_id,
+            )
+        )
+    allowed = runtime.security.kernel.list_authorized_resources(
+        call.context,
+        call.descriptor.tool_name,
+        tuple(resources),
+        now,
+    )
+    allowed_ids = {resource.resource_id for resource in allowed}
+    if any(resource not in resources for resource in allowed):
+        raise ToolError("Inventory authorization returned an unknown resource.")
+    filtered_structured = copy.deepcopy(dict(structured))
+    filtered_structured[key] = [
+        copy.deepcopy(item)
+        for item in items
+        if isinstance(item, Mapping) and item.get("id") in allowed_ids
+    ]
+    filtered = copy.deepcopy(dict(result))
+    filtered["structuredContent"] = filtered_structured
+    filtered["content"] = [
+        {
+            "type": "text",
+            "text": json.dumps(filtered_structured, indent=2, ensure_ascii=False),
+        }
+    ]
+    return filtered
+
+
+def _filter_todoist_inventory_result(
+    runtime: ServerRuntime,
+    call: AuthorizedToolCall,
+    result: Mapping[str, Any],
+    now: datetime,
+) -> dict[str, Any]:
+    directory = getattr(runtime.security.kernel, "person_labels", None)
+    project = call.resource.collection_id
+    if (
+        not isinstance(directory, PersonLabelDirectory)
+        or not project
+        or call.resource.resource_type != "todoist.task"
+        or call.resource.resource_id != f"collection:{project}"
+        or call.resource.owner_principal_id != call.context.principal_id
+    ):
+        raise ToolError("Todoist collection authorization is invalid.")
+    structured = result.get("structuredContent")
+    tasks = structured.get("tasks") if isinstance(structured, Mapping) else None
+    if not isinstance(tasks, list):
+        raise ToolError("Todoist inventory is invalid.")
+    candidates: list[tuple[ResourceRef, Mapping[str, Any]]] = []
+    seen: set[str] = set()
+    for task in tasks:
+        task_id = task.get("id") if isinstance(task, Mapping) else None
+        if (
+            not isinstance(task_id, str)
+            or not task_id.strip()
+            or task_id in seen
+            or task_id.startswith("collection:")
+            or task.get("project_id") != project
+        ):
+            raise ToolError("Todoist inventory identity is invalid.")
+        seen.add(task_id)
+        narrowing_label = call.arguments.get("label")
+        if narrowing_label is not None and (
+            not isinstance(task.get("labels"), list)
+            or narrowing_label.strip() not in task["labels"]
+        ):
+            continue
+        facts = classify_todoist_task_person_labels(task, directory.known_labels)
+        if facts is None:
+            continue
+        owner = directory.owner_for_person_labels(facts)
+        if owner is None:
+            continue
+        candidates.append((ResourceRef(
+            call.context.household_id, "todoist.task", task_id,
+            owner_principal_id=owner, collection_id=project,
+        ), task))
+    resources = tuple(resource for resource, _ in candidates)
+    allowed = runtime.security.kernel.list_authorized_resources(
+        call.context, call.descriptor.tool_name, resources, now
+    )
+    if any(resource not in resources for resource in allowed):
+        raise ToolError("Todoist authorization returned an unknown resource.")
+    permitted = set(allowed)
+    payload = {"tasks": [copy.deepcopy(dict(task)) for resource, task in candidates if resource in permitted]}
+    # Build every projection from the authorized tasks. Raw connector metadata,
+    # counts, text, and project/collaborator data must never escape this boundary.
+    return {
+        "structuredContent": payload,
+        "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+        "isError": False,
+    }
+
+
+def _safe_outcome_audit(
+    runtime: ServerRuntime,
+    call: AuthorizedToolCall,
+    result: Mapping[str, Any] | None,
+    outcome: str,
+    now: datetime,
+) -> bool:
+    try:
+        runtime.security.audit.record_outcome(call, result, outcome, now=now)
+    except Exception:
+        return False
+    return True
 
 
 def _plans(payload: dict[str, Any]) -> dict[str, Any]:
     data = _data_object(payload)
     plans = data.get("plans")
     if not isinstance(plans, list):
-        raise UpstreamError("ynab-local-api response is missing data.plans.")
+        raise ToolError("YNAB API response is missing data.plans.")
     return {"plans": plans, "default_plan": data.get("default_plan")}
 
 
@@ -312,7 +596,7 @@ def _categories(payload: dict[str, Any]) -> dict[str, Any]:
     data = _data_object(payload)
     groups = data.get("category_groups")
     if not isinstance(groups, list):
-        raise UpstreamError("ynab-local-api response is missing data.category_groups.")
+        raise ToolError("YNAB API response is missing data.category_groups.")
     return {"category_groups": groups, "server_knowledge": data.get("server_knowledge")}
 
 
@@ -320,10 +604,10 @@ def _month_summary(payload: dict[str, Any]) -> dict[str, Any]:
     data = _data_object(payload)
     month = data.get("month")
     if not isinstance(month, dict):
-        raise UpstreamError("ynab-local-api response is missing data.month.")
+        raise ToolError("YNAB API response is missing data.month.")
     categories = month.get("categories", [])
     if not isinstance(categories, list):
-        raise UpstreamError("ynab-local-api response has invalid data.month.categories.")
+        raise ToolError("YNAB API response has invalid data.month.categories.")
 
     summarized_categories = []
     for category in categories:
@@ -360,7 +644,7 @@ def _month_summary(payload: dict[str, Any]) -> dict[str, Any]:
 def _data_object(payload: dict[str, Any]) -> dict[str, Any]:
     data = payload.get("data")
     if not isinstance(data, dict):
-        raise UpstreamError("ynab-local-api response is missing a data object.")
+        raise ToolError("YNAB API response is missing a data object.")
     return data
 
 
@@ -419,34 +703,53 @@ def _jsonrpc_error(request_id: Any, code: int, message: str) -> dict[str, Any]:
     }
 
 
-def main() -> None:
+def startup_profile_from_env() -> StartupProfile:
+    value = os.getenv("HOME_MCP_PROFILE")
+    if value is None or not value.strip():
+        raise ValueError("HOME_MCP_PROFILE is required and must be owner or family.")
     try:
-        backend = os.getenv("HOME_MCP_YNAB_BACKEND", "local-api")
+        return StartupProfile(value.strip())
+    except ValueError as exc:
+        raise ValueError("HOME_MCP_PROFILE must be owner or family.") from exc
+
+
+def create_clients(profile: StartupProfile | None = None) -> HomeClients:
+    selected_profile = profile or startup_profile_from_env()
+    ynab = None
+    if selected_profile is StartupProfile.OWNER:
+        backend = os.getenv("HOME_MCP_YNAB_BACKEND", "direct")
         if backend == "official":
             raise ValueError("Official MCP backend is disabled while the My Budget-only lock is enforced.")
-        elif backend == "local-api":
-            client = HomeClients(
-                ynab=YnabReadClient(Settings.from_env()),
-                trello=(
-                    TrelloReadClient(trello_settings)
-                    if (trello_settings := TrelloSettings.optional_from_env()) is not None
-                    else None
-                ),
-                todoist=(
-                    TodoistClient(todoist_settings)
-                    if (todoist_settings := TodoistSettings.optional_from_env()) is not None
-                    else None
-                ),
+        elif backend in {"direct", "local-api"}:
+            from .integrations.ynab.client import Settings, YnabReadClient
+            ynab = YnabReadClient(Settings.from_env())
+        else:
+            raise ValueError("HOME_MCP_YNAB_BACKEND must be direct (local-api is a compatibility alias).")
+    return HomeClients(
+        ynab=ynab,
+        trello=TrelloReadClient(value) if (value := TrelloSettings.optional_from_env()) is not None else None,
+        todoist=TodoistClient(value) if (value := TodoistSettings.optional_from_env()) is not None else None,
+    )
+
+
+def main() -> None:
+    try:
+        profile = startup_profile_from_env()
+        client: HomeClients | ServerRuntime
+        if profile is StartupProfile.FAMILY:
+            client = load_family_runtime(
+                os.getenv("HOME_MCP_SECURITY_FACTORY"),
+                os.getenv("HOME_MCP_SECURITY_DATABASE"),
             )
         else:
-            raise ValueError("HOME_MCP_YNAB_BACKEND must be official or local-api.")
+            client = create_clients(profile)
     except (ValueError, TypeError) as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         raise SystemExit(2) from exc
     try:
         serve(sys.stdin, sys.stdout, client)
     finally:
-        if isinstance(client, OfficialYnab):
+        if not isinstance(client, (HomeClients, ServerRuntime)):
             client.close()
 
 

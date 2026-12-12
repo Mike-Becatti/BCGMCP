@@ -1,0 +1,18 @@
+# syntax=docker/dockerfile:1.7
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app
+
+RUN groupadd --system --gid 10002 familyegress && \
+    useradd --system --uid 10002 --gid familyegress --home /nonexistent familyegress
+WORKDIR /app
+RUN mkdir -p /app/family_pwa && \
+    chown -R familyegress:familyegress /app
+COPY --chown=familyegress:familyegress apps/family-pwa/backend/family_pwa/__init__.py \
+    apps/family-pwa/backend/family_pwa/email_egress_proxy.py \
+    ./family_pwa/
+
+USER 10002:10002
+CMD ["python", "-m", "family_pwa.email_egress_proxy"]

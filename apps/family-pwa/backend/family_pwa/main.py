@@ -1,0 +1,278 @@
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+import os
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .chat import (
+    ActionConflict,
+    ChatService,
+    OpenAIResponses,
+    ModelBudgetExceeded,
+    ToolExecutionFailed,
+    ToolOutcomeAmbiguous,
+)
+from .config import Settings
+from .database import Database
+from .mcp import StdioMcpClient
+from .publication import apply_active_publication
+from .security import Actor, SecurityGateway, load_security_gateway, require_csrf_header
+
+
+class ChatRequest(BaseModel):
+    conversation_id: str | None = None
+    message: str = Field(min_length=1, max_length=8_000)
+
+
+class ActionResponse(BaseModel):
+    conversation_id: str
+    message: str
+    pending_action: dict[str, Any] | None = None
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+
+
+class LoginVerifyRequest(BaseModel):
+    challenge_id: str = Field(min_length=1, max_length=128)
+    code: str = Field(min_length=1, max_length=32)
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    database: Database | None = None,
+    security: SecurityGateway | None = None,
+    mcp: Any = None,
+    model: Any = None,
+) -> FastAPI:
+    settings = settings or Settings.from_env()
+    settings.data_directory.mkdir(parents=True, exist_ok=True)
+    database = database or Database(settings.data_directory / "family-pwa.sqlite3")
+    security = security or load_security_gateway(settings)
+    if settings.mode == "login-only":
+        mcp = None
+        model = None
+    else:
+        mcp = mcp or StdioMcpClient(settings.mcp_command)
+    if settings.mode != "login-only" and model is None and settings.openai_api_key:
+        model = OpenAIResponses(
+            api_key=settings.openai_api_key, model=settings.openai_model,
+            max_output_tokens=settings.model_max_output_tokens,
+            max_input_bytes=settings.model_max_input_bytes,
+            timeout_seconds=settings.model_timeout_seconds,
+            request_limit=settings.model_request_limit,
+        )
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        yield
+        close = getattr(mcp, "close", None)
+        if close:
+            await close()
+
+    app = FastAPI(title="BCG Home Family PWA", version="0.1.0", lifespan=lifespan)
+    app.state.settings = settings
+    app.state.database = database
+    app.state.security = security
+    app.state.mcp = mcp
+    app.state.model = model
+    active_chats = 0
+
+    @asynccontextmanager
+    async def chat_slot():
+        nonlocal active_chats
+        if active_chats >= settings.chat_concurrency:
+            raise HTTPException(status_code=429, detail="Another chat request is running; wait for it to finish.")
+        active_chats += 1
+        try:
+            yield
+        finally:
+            active_chats -= 1
+
+    @app.middleware("http")
+    async def trusted_ingress(request: Request, call_next):
+        if settings.environment == "production":
+            try:
+                security.verify_ingress(request)
+                # Starlette's HTTP middleware creates a different Request for
+                # routes. Reuse this exact verified request for gateway calls
+                # so its canonical one-use cache is not consumed a second time.
+                request.scope["family_pwa.security_request"] = request
+            except HTTPException as exc:
+                return JSONResponse(
+                    status_code=exc.status_code,
+                    content={"detail": exc.detail},
+                )
+            except PermissionError:
+                return JSONResponse(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    content={"detail": "Trusted ingress assertion is required."},
+                )
+        return await call_next(request)
+
+    def security_request(request: Request) -> Request:
+        return request.scope.get("family_pwa.security_request", request)
+
+    def current_actor(request: Request) -> Actor:
+        return security.authenticate(security_request(request))
+
+    def mutation_guard(request: Request) -> None:
+        require_csrf_header(request)
+
+    def chat_service() -> ChatService:
+        require_chat_enabled()
+        if model is None:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="OpenAI is not configured.")
+        return ChatService(
+            database=database,
+            mcp=mcp,
+            model=model,
+            security=security,
+            confirmation_ttl_seconds=settings.confirmation_ttl_seconds,
+            max_tool_rounds=settings.max_tool_rounds,
+            tool_access=settings.tool_access,
+        )
+
+    def require_chat_enabled() -> None:
+        if settings.mode == "login-only":
+            raise HTTPException(status_code=503, detail="Chat and tools are disabled for this login test.")
+
+    def identity_response(actor: Actor) -> dict[str, Any]:
+        return {
+            "login": actor.login, "display_name": actor.display_name, "role": actor.role,
+            "capabilities": {"chat": settings.mode != "login-only", "tools": settings.mode != "login-only"},
+        }
+
+    @app.exception_handler(KeyError)
+    async def not_found(_: Request, exc: KeyError) -> JSONResponse:
+        return JSONResponse(status_code=404, content={"detail": str(exc).strip("'")})
+
+    @app.exception_handler(PermissionError)
+    async def forbidden(_: Request, exc: PermissionError) -> JSONResponse:
+        return JSONResponse(status_code=403, content={"detail": str(exc)})
+
+    @app.exception_handler(ValueError)
+    async def bad_request(_: Request, exc: ValueError) -> JSONResponse:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    @app.exception_handler(ActionConflict)
+    async def action_conflict(_: Request, exc: ActionConflict) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+    @app.exception_handler(ModelBudgetExceeded)
+    async def model_budget(_: Request, exc: ModelBudgetExceeded) -> JSONResponse:
+        return JSONResponse(status_code=429, content={"detail": str(exc)})
+
+    @app.exception_handler(ToolExecutionFailed)
+    async def tool_failed(_: Request, exc: ToolExecutionFailed) -> JSONResponse:
+        return JSONResponse(status_code=502, content={"detail": str(exc)})
+
+    @app.exception_handler(ToolOutcomeAmbiguous)
+    async def tool_ambiguous(_: Request, exc: ToolOutcomeAmbiguous) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc), "outcome": "ambiguous"})
+
+    @app.get("/health/live")
+    async def live() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/health/ready")
+    async def ready() -> JSONResponse:
+        checks: dict[str, str] = {}
+        if os.getenv("HOME_PWA_ACTIVATION_MARKER", "").strip():
+            try:
+                apply_active_publication("app", health=True)
+                checks["activation"] = "ok"
+            except (Exception, SystemExit):
+                checks["activation"] = "failed"
+        try:
+            database.check()
+            checks["database"] = "ok"
+        except Exception:
+            checks["database"] = "failed"
+        if settings.mode == "login-only":
+            checks["mcp"] = "disabled"
+            checks["openai"] = "disabled"
+        else:
+            try:
+                await mcp.ping()
+                checks["mcp"] = "ok"
+            except Exception:
+                checks["mcp"] = "failed"
+            checks["openai"] = "configured" if model is not None else "missing"
+        ready_state = (
+            checks.get("activation", "ok") == "ok"
+            and checks["database"] == "ok"
+            and (settings.mode == "login-only" or (checks["mcp"] == "ok" and model is not None))
+        )
+        return JSONResponse(status_code=200 if ready_state else 503, content={"status": "ready" if ready_state else "not_ready", "checks": checks})
+
+    @app.get("/api/me")
+    async def me(actor: Actor = Depends(current_actor)) -> dict[str, Any]:
+        return identity_response(actor)
+
+    @app.get("/api/auth/session")
+    async def auth_session(actor: Actor = Depends(current_actor)) -> dict[str, Any]:
+        return identity_response(actor)
+
+    @app.post("/api/auth/request-code", dependencies=[Depends(mutation_guard)])
+    async def request_code(body: LoginRequest, request: Request) -> dict[str, str]:
+        receipt = await security.begin_login(security_request(request), body.email.strip())
+        return {
+            "challenge_id": receipt.challenge_id,
+            "expires_at": receipt.expires_at.isoformat(),
+        }
+
+    @app.post("/api/auth/verify-code", dependencies=[Depends(mutation_guard)])
+    async def verify_code(
+        body: LoginVerifyRequest,
+        request: Request,
+        response: Response,
+    ) -> dict[str, str]:
+        session = await security.complete_login(
+            security_request(request),
+            body.challenge_id.strip(),
+            body.code.strip(),
+        )
+        security.write_session_cookie(response, session)
+        return {"status": "authenticated"}
+
+    @app.post("/api/auth/logout", dependencies=[Depends(mutation_guard)])
+    async def logout(request: Request, response: Response) -> dict[str, str]:
+        await security.logout(security_request(request), response)
+        return {"status": "signed_out"}
+
+    @app.get("/api/conversations/{conversation_id}/messages")
+    async def messages(conversation_id: str, actor: Actor = Depends(current_actor)) -> dict[str, Any]:
+        require_chat_enabled()
+        return {"messages": database.messages(conversation_id, actor.subject_id)}
+
+    @app.post("/api/chat", response_model=ActionResponse, dependencies=[Depends(mutation_guard)])
+    async def chat(body: ChatRequest, actor: Actor = Depends(current_actor)) -> ActionResponse:
+        async with chat_slot():
+            result = await chat_service().send(actor, body.conversation_id, body.message.strip())
+        return ActionResponse(**result.__dict__)
+
+    @app.post("/api/actions/{action_id}/confirm", response_model=ActionResponse, dependencies=[Depends(mutation_guard)])
+    async def confirm(action_id: str, actor: Actor = Depends(current_actor)) -> ActionResponse:
+        async with chat_slot():
+            result = await chat_service().confirm(actor, action_id)
+        return ActionResponse(**result.__dict__)
+
+    @app.post("/api/actions/{action_id}/reject", response_model=ActionResponse, dependencies=[Depends(mutation_guard)])
+    async def reject(action_id: str, actor: Actor = Depends(current_actor)) -> ActionResponse:
+        result = await chat_service().reject(actor, action_id)
+        return ActionResponse(**result.__dict__)
+
+    static_directory = settings.static_directory
+    if static_directory and static_directory.is_dir():
+        app.mount("/", StaticFiles(directory=static_directory, html=True), name="pwa")
+
+    return app

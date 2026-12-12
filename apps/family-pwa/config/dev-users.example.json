@@ -1,0 +1,24 @@
+{
+  "users": [
+    {
+      "login": "developer@example.com",
+      "display_name": "Local Developer",
+      "role": "developer",
+      "tools": [
+        {"name": "trello_get_home_board_snapshot", "action": "view"},
+        {"name": "trello_list_home_cards", "action": "view"},
+        {"name": "trello_create_home_card", "action": "create"},
+        {"name": "trello_move_home_card", "action": "update"},
+        {"name": "trello_create_home_checklist", "action": "create"},
+        {"name": "trello_add_home_checklist_item", "action": "create"},
+        {"name": "trello_set_home_check_item", "action": "complete"},
+        {"name": "todoist_get_daily_routines_snapshot", "action": "view"},
+        {"name": "todoist_list_daily_routines", "action": "view"},
+        {"name": "todoist_create_daily_routine", "action": "create"},
+        {"name": "todoist_update_daily_routine", "action": "update"},
+        {"name": "todoist_complete_daily_routine", "action": "complete"},
+        {"name": "todoist_reopen_daily_routine", "action": "update"}
+      ]
+    }
+  ]
+}

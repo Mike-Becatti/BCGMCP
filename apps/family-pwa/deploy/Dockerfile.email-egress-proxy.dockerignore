@@ -1,0 +1,7 @@
+**
+!apps/
+!apps/family-pwa/
+!apps/family-pwa/backend/
+!apps/family-pwa/backend/family_pwa/
+!apps/family-pwa/backend/family_pwa/__init__.py
+!apps/family-pwa/backend/family_pwa/email_egress_proxy.py

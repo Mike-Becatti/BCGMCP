@@ -1,0 +1,36 @@
+x-operation: &operation
+  image: home-family-pwa:synthetic-review
+  network_mode: none
+  environment: &environment
+    HOME_PWA_ENV: test
+    HOME_PWA_ACTIVATION_MARKER: /activation/current.json
+    HOME_PWA_DATA_DIR: /data
+    HOME_MCP_SECURITY_DATABASE: /security/security.sqlite3
+    HOME_MCP_SECURITY_DELIVERY_DATABASE: /delivery/delivery.sqlite3
+    HOME_MCP_SECURITY_CONTEXT_KEY_FILE: /fixtures/crash-fixtures/context.key
+    HOME_MCP_SECURITY_DELIVERY_KEY_FILE: /fixtures/crash-fixtures/delivery.key
+    HOME_PWA_BACKUP_HMAC_KEY_FILE: /fixtures/crash-fixtures/backup.key
+  volumes:
+    - pwa:/data
+    - security:/security
+    - delivery:/delivery
+    - activation:/activation
+    - fixtures:/fixtures:ro
+    - fixtures:/backups:ro
+  healthcheck:
+    disable: true
+services:
+  app:
+    <<: *operation
+  restore:
+    <<: *operation
+    profiles: [operations]
+    entrypoint: [python, -m, family_pwa.restore]
+volumes:
+  pwa:
+  security:
+  delivery:
+  activation:
+  fixtures:
+    external: true
+    name: home-pwa-synthetic-crash-fixtures

@@ -4,15 +4,46 @@ import json
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 TODOIST_API_URL = "https://api.todoist.com/api/v1"
 TODOIST_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 TODOIST_TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_-]{20,256}$")
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, response, code, message, headers, new_url):
+        return None
+
+
+# Credentials must never follow an upstream redirect to another endpoint.
+urlopen = build_opener(_NoRedirect()).open
+
+
+def classify_todoist_task_person_labels(
+    task: Mapping[str, Any], known_labels: frozenset[str]
+) -> tuple[str, ...] | None:
+    """Return one canonical person fact, never an ownership or permission grant.
+
+    There is no trusted category allowlist for this milestone. Any unknown label
+    must hide the task, because it could name another person. The canonical
+    directory resolves the fact to an owner; the kernel authorizes that resource.
+    """
+    from .security.person_labels import normalize_person_label
+
+    if not isinstance(task, Mapping) or not isinstance(task.get("labels"), list):
+        return None
+    try:
+        normalized = [normalize_person_label(label) for label in task["labels"]]
+    except (TypeError, ValueError):
+        return None
+    if len(normalized) != 1 or normalized[0] not in known_labels:
+        return None
+    return tuple(normalized)
 
 
 TODOIST_TOOLS: list[dict[str, Any]] = [
@@ -194,11 +225,31 @@ class TodoistClient:
         return {"project": project, "collaborators": collaborators}
 
     def list_tasks(self, label: str | None = None) -> dict[str, Any]:
+        if label is not None and (
+            not isinstance(label, str) or not label.strip() or len(label) > 100
+        ):
+            raise TodoistError("todoist.invalid_label")
         project = self._project()
         query = {"project_id": self._settings.project_id}
         if label is not None:
             query["label"] = label
         tasks = self._paginate("/tasks", query)
+        task_ids: set[str] = set()
+        for task in tasks:
+            self._task_object(task, "task")
+            if task["id"] in task_ids:
+                raise TodoistError("todoist.invalid_task_identity")
+            task_ids.add(task["id"])
+            if task.get("project_id") != self._settings.project_id:
+                raise TodoistError("todoist.scope_mismatch reason=task_project")
+            if label is not None:
+                labels = task.get("labels")
+                if not isinstance(labels, list) or any(not isinstance(item, str) for item in labels):
+                    raise TodoistError("todoist.invalid_task_labels")
+        if label is not None:
+            # Upstream query filtering is advisory; enforce the exact label locally.
+            # This narrows results only and does not authorize a person's visibility.
+            tasks = [task for task in tasks if label in task["labels"]]
         return {"project": project, "tasks": tasks}
 
     def create_task(
@@ -211,19 +262,24 @@ class TodoistClient:
     ) -> dict[str, Any]:
         self._require_write()
         self._project()
-        task = self._request(
-            "POST",
-            "/tasks",
-            payload={
-                "content": content,
-                "description": description,
-                "project_id": self._settings.project_id,
-                "labels": labels,
-                "due_string": due_string,
-                "priority": priority,
-            },
+        task = self._task_object(
+            self._request(
+                "POST",
+                "/tasks",
+                payload={
+                    "content": content,
+                    "description": description,
+                    "project_id": self._settings.project_id,
+                    "labels": labels,
+                    "due_string": due_string,
+                    "priority": priority,
+                },
+            ),
+            "created task",
         )
-        return {"task": self._task_object(task, "created task")}
+        if task.get("project_id") != self._settings.project_id:
+            raise TodoistError("todoist.scope_mismatch reason=created_task_project")
+        return {"task": task}
 
     def update_task(self, task_id: str, changes: dict[str, Any]) -> dict[str, Any]:
         self._require_write()
@@ -239,9 +295,8 @@ class TodoistClient:
 
     def reopen_task(self, task_id: str) -> dict[str, Any]:
         self._require_write()
-        self._project()
-        self._request("POST", f"/tasks/{task_id}/reopen")
         task = self._assert_task_in_project(task_id)
+        self._request("POST", f"/tasks/{task_id}/reopen")
         return {"task": task, "completed": False}
 
     def _project(self) -> dict[str, Any]:
@@ -270,6 +325,7 @@ class TodoistClient:
     def _paginate(self, path: str, query: dict[str, str] | None = None) -> list[dict[str, Any]]:
         values: list[dict[str, Any]] = []
         cursor: str | None = None
+        seen_cursors: set[str] = set()
         while True:
             page_query = dict(query or {})
             page_query["limit"] = "200"
@@ -287,6 +343,9 @@ class TodoistClient:
                 return values
             if not isinstance(cursor, str) or not cursor:
                 raise TodoistError("Todoist returned an invalid pagination cursor.")
+            if cursor in seen_cursors:
+                raise TodoistError("todoist.invalid_pagination_cursor")
+            seen_cursors.add(cursor)
 
     def _require_write(self) -> None:
         if not self.write_enabled:
@@ -294,7 +353,12 @@ class TodoistClient:
 
     @staticmethod
     def _task_object(value: Any, description: str) -> dict[str, Any]:
-        if not isinstance(value, dict) or not isinstance(value.get("id"), str):
+        if (
+            not isinstance(value, dict)
+            or not isinstance(value.get("id"), str)
+            or not TODOIST_ID_PATTERN.fullmatch(value["id"])
+            or value["id"].startswith("tmp-")
+        ):
             raise TodoistError(f"Todoist returned an invalid {description}.")
         return value
 
@@ -321,10 +385,9 @@ class TodoistClient:
             with urlopen(request, timeout=self._settings.timeout_seconds) as response:
                 raw = response.read()
         except HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise TodoistError(f"Todoist returned HTTP {exc.code}: {detail}") from exc
-        except URLError as exc:
-            raise TodoistError(f"Todoist is unavailable: {exc.reason}") from exc
+            raise TodoistError(f"todoist.upstream_http_error status={exc.code}") from exc
+        except (URLError, OSError) as exc:
+            raise TodoistError("todoist.upstream_unavailable") from exc
         if not raw:
             return None
         try:

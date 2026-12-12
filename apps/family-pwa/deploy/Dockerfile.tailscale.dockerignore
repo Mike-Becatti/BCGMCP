@@ -1,0 +1,7 @@
+**
+!apps/
+!apps/family-pwa/
+!apps/family-pwa/deploy/
+!apps/family-pwa/deploy/tailscale/
+!apps/family-pwa/deploy/tailscale/health.go
+!apps/family-pwa/deploy/tailscale/health_test.go

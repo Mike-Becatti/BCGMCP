@@ -22,13 +22,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=["local-api", "official"], default="local-api")
+    parser.add_argument("--backend", choices=["direct", "local-api", "official"], default="direct")
     parser.add_argument("--registered", action="store_true", help="Use and verify Codex's saved home MCP registration.")
     options = parser.parse_args()
     backend = options.backend
     environment = os.environ.copy()
     environment.update({
         "HOME_MCP_YNAB_BACKEND": backend,
+        "HOME_MCP_PROFILE": "owner",
         "HOME_MCP_YNAB_ACCESS": "read-only",
         "HOME_MCP_YNAB_TIMEOUT_SECONDS": "600",
         "HOME_MCP_YNAB_BRIDGE_COMMAND": json.dumps([
@@ -38,7 +39,7 @@ def main() -> None:
             "--bind-host", "127.0.0.1", "--auth-timeout", "600",
         ]),
     })
-    if backend == "local-api":
+    if backend in {"local-api", "direct"}:
         environment.pop("HOME_MCP_YNAB_BRIDGE_COMMAND", None)
     command = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "run.ps1")]
     if options.registered:
@@ -51,15 +52,15 @@ def main() -> None:
         entry = json.loads(registered.stdout)
         transport = entry.get("transport", {})
         saved_environment = transport.get("env", {})
-        if not entry.get("enabled") or saved_environment.get("HOME_MCP_YNAB_BACKEND") != "local-api" or saved_environment.get("HOME_MCP_YNAB_ACCESS") != "read-only":
-            raise RuntimeError("Saved Codex registration must enable the local-api read-only backend.")
+        if not entry.get("enabled") or saved_environment.get("HOME_MCP_YNAB_BACKEND") not in {"local-api", "direct"} or saved_environment.get("HOME_MCP_YNAB_ACCESS") != "read-only":
+            raise RuntimeError("Saved Codex registration must enable the direct read-only backend (local-api alias accepted).")
         saved_command = [transport.get("command"), *transport.get("args", [])]
         if saved_command != command:
             raise RuntimeError("Saved home MCP launcher does not match this project's expected launcher.")
         environment.update(saved_environment)
         command = saved_command
         backend = "local-api"
-        print("Using verified saved Codex MCP registration: home (local-api, read-only).", flush=True)
+        print("Using verified saved Codex MCP registration: home (direct, read-only; legacy alias accepted).", flush=True)
     environment.pop("DEBUG", None)
     process = subprocess.Popen(
         command,
@@ -118,10 +119,11 @@ def main() -> None:
         process.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
         process.stdin.flush()
         tools = request(2, "tools/list")["tools"]
+        tools = [tool for tool in tools if tool["name"].startswith("ynab_")]
         if not tools or any(tool.get("annotations", {}).get("readOnlyHint") is not True for tool in tools):
             raise RuntimeError("Read-only tool discovery check failed.")
         print("Read-only tool discovery passed: " + ", ".join(tool["name"] for tool in tools), flush=True)
-        if backend == "local-api" and {tool["name"] for tool in tools} != {
+        if backend in {"local-api", "direct"} and {tool["name"] for tool in tools} != {
             "ynab_list_plans", "ynab_list_categories", "ynab_get_month_summary"
         }:
             raise RuntimeError("Unexpected local API tool catalog.")
@@ -129,7 +131,7 @@ def main() -> None:
         if plans.get("isError"):
             raise RuntimeError("YNAB list_plans returned a tool error; budget/error content suppressed.")
         print("PASS: Live YNAB list_plans succeeded through run.ps1; financial payload omitted.", flush=True)
-        if backend == "local-api":
+        if backend in {"local-api", "direct"}:
             plan_list = plans.get("structuredContent", {}).get("plans")
             if not isinstance(plan_list, list) or not plan_list or not plan_list[0].get("id"):
                 raise RuntimeError("No accessible plan returned for the category/month checks.")

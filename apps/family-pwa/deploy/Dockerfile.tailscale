@@ -1,0 +1,6 @@
+FROM golang:1.26-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd AS checker
+WORKDIR /src
+COPY apps/family-pwa/deploy/tailscale/health.go apps/family-pwa/deploy/tailscale/health_test.go ./
+RUN GO111MODULE=off go test && CGO_ENABLED=0 GO111MODULE=off go build -trimpath -ldflags='-s -w' -o /tailscale-health health.go
+FROM ghcr.io/tailscale/tailscale:v1.106.4@sha256:f35eb2bb8142b452a8f3bd04b163406200c3a28cb11437b539efdec9bad23a9c
+COPY --from=checker /tailscale-health /usr/local/bin/tailscale-health

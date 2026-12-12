@@ -11,6 +11,8 @@ import threading
 import time
 from typing import Any
 
+from .tool_errors import ToolError
+
 
 READ_TOOLS = frozenset({
     "list_plans", "list_accounts", "list_current_month", "list_category_details",
@@ -24,7 +26,7 @@ WRITE_TOOLS = frozenset({
 })
 
 
-class BridgeError(Exception):
+class BridgeError(ToolError):
     pass
 
 

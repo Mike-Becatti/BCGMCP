@@ -1,0 +1,13 @@
+**
+!home_mcp_server/
+!home_mcp_server/__init__.py
+!home_mcp_server/security/
+!home_mcp_server/security/**
+!apps/
+!apps/family-pwa/
+!apps/family-pwa/backend/
+!apps/family-pwa/backend/family_pwa/
+!apps/family-pwa/backend/family_pwa/__init__.py
+!apps/family-pwa/backend/family_pwa/ingress_proxy.py
+**/__pycache__/
+**/*.pyc

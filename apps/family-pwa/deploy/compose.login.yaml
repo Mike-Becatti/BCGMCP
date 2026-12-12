@@ -1,0 +1,122 @@
+# Explicit production login test. Use the SAME project as the existing sidecar.
+# No model, MCP child, connector credentials, email worker, or external app egress.
+name: home-family-pwa
+services:
+  app:
+    build:
+      context: ../../..
+      dockerfile: apps/family-pwa/deploy/Dockerfile
+    restart: unless-stopped
+    environment:
+      HOME_PWA_ENV: production
+      HOME_PWA_MODE: login-only
+      HOME_PWA_DATA_DIR: /data
+      HOME_PWA_STATIC_DIR: /app/static
+      HOME_PWA_ACTIVATION_MARKER: /activation/current.json
+      HOME_PWA_SECURITY_FACTORY: home_mcp_server.security.factories:create_pwa_security_gateway
+      HOME_MCP_PROFILE: family
+      HOME_MCP_SECURITY_DATABASE: /security/security.sqlite3
+      HOME_MCP_SECURITY_DELIVERY_DATABASE: /delivery/delivery.sqlite3
+      HOME_MCP_SECURITY_POLICY_FILE: /security/policy.json
+      HOME_MCP_SECURITY_CONTEXT_KEY_FILE: /run/secrets/security_context_key
+      HOME_MCP_SECURITY_DELIVERY_KEY_FILE: /run/secrets/home-mcp-delivery-key
+      HOME_MCP_SECURITY_INGRESS_KEYRING_FILE: /run/secrets/home-mcp-ingress-keyring.json
+      HOME_MCP_SECURITY_DEPLOYMENT_ID: "${HOME_MCP_SECURITY_DEPLOYMENT_ID:?set explicit deployment ID}"
+      HOME_MCP_SECURITY_INGRESS_ISSUER: home-family-ingress-proxy
+      HOME_MCP_SECURITY_INGRESS_ORIGIN: tailscale-serve-sidecar
+    volumes:
+      - family_pwa_data:/data
+      - family_security_data:/security
+      - family_delivery_data:/delivery
+      - family_restore_activation:/activation:ro
+      - ../config/security-policy.json:/security/policy.json:ro
+    secrets:
+      - security_context_key
+      - home-mcp-delivery-key
+      - source: home-mcp-ingress-keyring
+        target: home-mcp-ingress-keyring.json
+    networks: [app-private]
+    read_only: true
+    tmpfs: ["/tmp:size=64m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, python, -m, family_pwa.verified_start, verify, app]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+  ingress-proxy:
+    build:
+      context: ../../..
+      dockerfile: apps/family-pwa/deploy/Dockerfile.ingress-proxy
+    restart: unless-stopped
+    environment:
+      HOME_MCP_SECURITY_POLICY_FILE: /security/policy.json
+      HOME_MCP_SECURITY_INGRESS_KEYRING_FILE: /run/secrets/home-mcp-ingress-keyring.json
+      HOME_MCP_SECURITY_DEPLOYMENT_ID: "${HOME_MCP_SECURITY_DEPLOYMENT_ID:?set explicit deployment ID}"
+      HOME_MCP_SECURITY_INGRESS_ISSUER: home-family-ingress-proxy
+      HOME_MCP_SECURITY_INGRESS_ORIGIN: tailscale-serve-sidecar
+      HOME_PWA_INGRESS_SIDECAR_HOST: tailscale
+      HOME_PWA_INGRESS_UPSTREAM_HOST: app
+    volumes:
+      - ../config/security-policy.json:/security/policy.json:ro
+    secrets:
+      - source: home-mcp-ingress-keyring
+        target: home-mcp-ingress-keyring.json
+    networks: [tailnet-ingress, app-private]
+    read_only: true
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, python, -m, family_pwa.ingress_proxy, --health]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+  bootstrap-activation:
+    build:
+      context: ../../..
+      dockerfile: apps/family-pwa/deploy/Dockerfile
+    profiles: [operations]
+    network_mode: none
+    command: [python, -m, family_pwa.bootstrap_activation]
+    environment:
+      HOME_PWA_ACTIVATION_BOOTSTRAP: "1"
+      HOME_PWA_ACTIVATION_MARKER: /activation/current.json
+      HOME_PWA_DATA_DIR: /data
+      HOME_MCP_SECURITY_DATABASE: /security/security.sqlite3
+      HOME_MCP_SECURITY_DELIVERY_DATABASE: /delivery/delivery.sqlite3
+      HOME_MCP_SECURITY_POLICY_FILE: /security/policy.json
+      HOME_MCP_SECURITY_CONTEXT_KEY_FILE: /run/secrets/security_context_key
+      HOME_MCP_SECURITY_DELIVERY_KEY_FILE: /run/secrets/home-mcp-delivery-key
+    volumes:
+      - family_pwa_data:/data
+      - family_security_data:/security
+      - family_delivery_data:/delivery
+      - family_restore_activation:/activation
+      - ../config/security-policy.json:/security/policy.json:ro
+    secrets: [security_context_key, home-mcp-delivery-key]
+    read_only: true
+    tmpfs: ["/tmp:size=64m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+volumes:
+  family_pwa_data:
+  family_security_data:
+  family_delivery_data:
+  family_restore_activation:
+networks:
+  app-private:
+    internal: true
+  tailnet-ingress:
+    external: true
+    name: home-family-pwa_tailnet-ingress
+secrets:
+  security_context_key:
+    file: ../config/security_context_key.bin
+  home-mcp-delivery-key:
+    file: ../config/home-mcp-delivery-key
+  home-mcp-ingress-keyring:
+    file: ../config/home-mcp-ingress-keyring.json

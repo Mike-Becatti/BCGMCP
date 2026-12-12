@@ -1,0 +1,401 @@
+name: home-family-pwa
+
+services:
+  app:
+    build:
+      context: ../../..
+      dockerfile: apps/family-pwa/deploy/Dockerfile
+    restart: unless-stopped
+    environment:
+      HOME_PWA_ENV: production
+      HOME_PWA_DATA_DIR: /data
+      HOME_PWA_STATIC_DIR: /app/static
+      HOME_PWA_ACTIVATION_MARKER: /activation/current.json
+      OPENAI_API_KEY_FILE: /run/secrets/openai_api_key
+      HOME_MCP_PROFILE: family
+      HOME_PWA_SECURITY_FACTORY: home_mcp_server.security.factories:create_pwa_security_gateway
+      HOME_MCP_SECURITY_FACTORY: home_mcp_server.security.factories:create_mcp_security_runtime
+      HOME_MCP_SECURITY_DATABASE: /security/security.sqlite3
+      HOME_MCP_SECURITY_DELIVERY_DATABASE: /delivery/delivery.sqlite3
+      HOME_MCP_SECURITY_POLICY_FILE: /security/policy.json
+      HOME_MCP_SECURITY_CONTEXT_KEY_FILE: /run/secrets/security_context_key
+      HOME_MCP_SECURITY_DELIVERY_KEY_FILE: /run/secrets/home-mcp-delivery-key
+      HOME_MCP_SECURITY_INGRESS_KEYRING_FILE: /run/secrets/home-mcp-ingress-keyring.json
+      HOME_MCP_SECURITY_DEPLOYMENT_ID: "${HOME_MCP_SECURITY_DEPLOYMENT_ID:?set the explicit deployment ID}"
+      HOME_MCP_SECURITY_INGRESS_ISSUER: home-family-ingress-proxy
+      HOME_MCP_SECURITY_INGRESS_ORIGIN: tailscale-serve-sidecar
+      OPENAI_MODEL: "${OPENAI_MODEL:-gpt-5.4-mini}"
+      HOME_MCP_TODOIST_TOKEN: "${HOME_MCP_TODOIST_TOKEN:?set the locked family Todoist token}"
+      HOME_MCP_TODOIST_PROJECT_ID: "${HOME_MCP_TODOIST_PROJECT_ID:?set the locked family Todoist project ID}"
+      HOME_MCP_TODOIST_PROJECT_NAME: "${HOME_MCP_TODOIST_PROJECT_NAME:-BCG Daily Routines}"
+      HOME_MCP_TODOIST_ACCESS: "${HOME_MCP_TODOIST_ACCESS:-read-only}"
+    networks:
+      app-private: {}
+      app-egress:
+        gw_priority: 1
+    volumes:
+      - family_pwa_data:/data
+      - family_security_data:/security
+      - family_delivery_data:/delivery
+      - family_restore_activation:/activation:ro
+      - ../config/security-policy.json:/security/policy.json:ro
+    secrets:
+      - openai_api_key
+      - security_context_key
+      - home-mcp-delivery-key
+      - source: home-mcp-ingress-keyring
+        target: home-mcp-ingress-keyring.json
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-m", "family_pwa.verified_start", "verify", "app"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+  ingress-proxy:
+    build:
+      context: ../../..
+      dockerfile: apps/family-pwa/deploy/Dockerfile.ingress-proxy
+    restart: unless-stopped
+    environment:
+      HOME_MCP_SECURITY_POLICY_FILE: /security/policy.json
+      HOME_MCP_SECURITY_INGRESS_KEYRING_FILE: /run/secrets/home-mcp-ingress-keyring.json
+      HOME_MCP_SECURITY_DEPLOYMENT_ID: "${HOME_MCP_SECURITY_DEPLOYMENT_ID:?set the explicit deployment ID}"
+      HOME_MCP_SECURITY_INGRESS_ISSUER: home-family-ingress-proxy
+      HOME_MCP_SECURITY_INGRESS_ORIGIN: tailscale-serve-sidecar
+      HOME_PWA_INGRESS_LISTEN_HOST: 0.0.0.0
+      HOME_PWA_INGRESS_LISTEN_PORT: "8081"
+      HOME_PWA_INGRESS_UPSTREAM_HOST: app
+      HOME_PWA_INGRESS_UPSTREAM_PORT: "8080"
+      HOME_PWA_INGRESS_SIDECAR_HOST: tailscale
+    volumes:
+      - ../config/security-policy.json:/security/policy.json:ro
+    secrets:
+      - source: home-mcp-ingress-keyring
+        target: home-mcp-ingress-keyring.json
+    networks:
+      - tailnet-ingress
+      - app-private
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-m", "family_pwa.ingress_proxy", "--health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+  tailscale:
+    build:
+      context: ../../..
+      dockerfile: apps/family-pwa/deploy/Dockerfile.tailscale
+    restart: unless-stopped
+    environment:
+      TS_AUTHKEY: file:/run/secrets/tailscale_auth_key
+      TS_AUTH_ONCE: "true"
+      TS_ACCEPT_DNS: "false"
+      TS_HOSTNAME: "${HOME_PWA_TAILSCALE_HOSTNAME:?set the non-sensitive Tailscale hostname}"
+      TS_SERVE_CONFIG: /config/serve.json
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "true"
+    volumes:
+      - tailscale_state:/var/lib/tailscale
+      - ./tailscale:/config:ro
+    secrets:
+      - source: tailscale-auth-key
+        target: tailscale_auth_key
+    networks:
+      tailnet-ingress: {}
+      tailscale-control:
+        gw_priority: 1
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+      - /var/run/tailscale:size=16m,mode=0700
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/tailscale-health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+  email-worker:
+    build:
+      context: ../../..
+      dockerfile: apps/family-pwa/deploy/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      email-egress-proxy:
+        condition: service_healthy
+    command: ["python", "-m", "family_pwa.verified_start", "email-worker"]
+    environment:
+      HOME_PWA_ACTIVATION_MARKER: /activation/current.json
+      HOME_MCP_SECURITY_EMAIL_WORKER_ENVIRONMENT: production
+      HOME_MCP_SECURITY_DELIVERY_DATABASE: /security/delivery.sqlite3
+      HOME_MCP_SECURITY_DELIVERY_KEY_FILE: /run/secrets/home-mcp-delivery-key
+      HOME_MCP_SECURITY_DELIVERY_RECIPIENTS_FILE: /run/secrets/home-mcp-delivery-recipients.json
+      HOME_MCP_SECURITY_EMAIL_PROVIDER: home_mcp_server.security.agentmail_delivery:create_agentmail_email_provider
+      HOME_MCP_AGENTMAIL_INBOX_ID: "${HOME_MCP_AGENTMAIL_INBOX_ID:?set the approved sender inbox in ignored deployment configuration}"
+      HOME_MCP_AGENTMAIL_API_KEY_FILE: /run/secrets/home-mcp-agentmail-api-key
+      HOME_MCP_AGENTMAIL_TIMEOUT_SECONDS: "10"
+      HOME_MCP_SECURITY_EMAIL_WORKER_CONCURRENCY: "1"
+      HOME_MCP_SECURITY_EMAIL_WORKER_POLL_SECONDS: "1"
+      HOME_MCP_SECURITY_EMAIL_WORKER_STALE_SECONDS: "120"
+      HTTPS_PROXY: http://email-egress-proxy:3128
+      NO_PROXY: ""
+    networks:
+      - email-worker-private
+    volumes:
+      - family_delivery_data:/security
+      - family_restore_activation:/activation:ro
+    secrets:
+      - home-mcp-delivery-key
+      - source: home-mcp-delivery-recipients
+        target: home-mcp-delivery-recipients.json
+      - home-mcp-agentmail-api-key
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -m
+        - family_pwa.verified_start
+        - verify
+        - email-worker
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+  email-egress-proxy:
+    build:
+      context: ../../..
+      dockerfile: apps/family-pwa/deploy/Dockerfile.email-egress-proxy
+    restart: unless-stopped
+    command: ["python", "-m", "family_pwa.email_egress_proxy"]
+    environment:
+      HOME_PWA_EMAIL_PROXY_HOST: 0.0.0.0
+      HOME_PWA_EMAIL_PROXY_PORT: "3128"
+    networks:
+      email-worker-private: {}
+      email-worker-egress:
+        gw_priority: 1
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -m
+        - family_pwa.email_egress_proxy
+        - --health
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  delivery-reconciler:
+    build:
+      context: ../../..
+      dockerfile: apps/family-pwa/deploy/Dockerfile
+    restart: unless-stopped
+    network_mode: none
+    command: ["python", "-m", "family_pwa.verified_start", "delivery-reconciler"]
+    environment:
+      HOME_PWA_ACTIVATION_MARKER: /activation/current.json
+      HOME_MCP_SECURITY_DATABASE: /security/security.sqlite3
+      HOME_MCP_SECURITY_DELIVERY_DATABASE: /delivery/delivery.sqlite3
+      HOME_MCP_SECURITY_POLICY_FILE: /security/policy.json
+      HOME_MCP_SECURITY_CONTEXT_KEY_FILE: /run/secrets/security_context_key
+      HOME_MCP_SECURITY_DELIVERY_KEY_FILE: /run/secrets/home-mcp-delivery-key
+      HOME_MCP_SECURITY_DELIVERY_RECONCILER_POLL_SECONDS: "1"
+    volumes:
+      - family_security_data:/security
+      - family_delivery_data:/delivery
+      - family_restore_activation:/activation:ro
+      - ../config/security-policy.json:/security/policy.json:ro
+    secrets:
+      - security_context_key
+      - home-mcp-delivery-key
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -m
+        - family_pwa.verified_start
+        - verify
+        - delivery-reconciler
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+  backup:
+    build:
+      context: ../../..
+      dockerfile: apps/family-pwa/deploy/Dockerfile
+    profiles: ["operations"]
+    network_mode: none
+    user: "10001:10001"
+    command: ["python", "-m", "family_pwa.verified_start", "backup"]
+    environment:
+      HOME_PWA_ACTIVATION_MARKER: /activation/current.json
+      HOME_PWA_DATABASE: /data/family-pwa.sqlite3
+      HOME_MCP_SECURITY_DATABASE: /security/security.sqlite3
+      HOME_MCP_SECURITY_DELIVERY_DATABASE: /delivery/delivery.sqlite3
+      HOME_MCP_SECURITY_CONTEXT_KEY_FILE: /run/secrets/security_context_key
+      HOME_MCP_SECURITY_DELIVERY_KEY_FILE: /run/secrets/home-mcp-delivery-key
+      HOME_PWA_BACKUP_DIR: /backups
+      HOME_PWA_BACKUP_HMAC_KEY_FILE: /run/secrets/backup_hmac_key
+      HOME_PWA_BACKUP_RETENTION: "14"
+    volumes:
+      - family_pwa_data:/data:ro
+      - family_security_data:/security:ro
+      - family_delivery_data:/delivery:ro
+      - family_restore_activation:/activation:ro
+      - ../backups:/backups
+    secrets:
+      - backup_hmac_key
+      - security_context_key
+      - home-mcp-delivery-key
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  restore:
+    build:
+      context: ../../..
+      dockerfile: apps/family-pwa/deploy/Dockerfile
+    profiles: ["operations"]
+    network_mode: none
+    entrypoint: ["python", "-m", "family_pwa.restore"]
+    command: ["--help"]
+    environment:
+      HOME_PWA_ACTIVATION_MARKER: /activation/current.json
+      HOME_PWA_BACKUP_HMAC_KEY_FILE: /run/secrets/backup_hmac_key
+      HOME_MCP_SECURITY_CONTEXT_KEY_FILE: /run/secrets/security_context_key
+      HOME_MCP_SECURITY_DELIVERY_KEY_FILE: /run/secrets/home-mcp-delivery-key
+    volumes:
+      - family_pwa_data:/data
+      - family_security_data:/security
+      - family_delivery_data:/delivery
+      - family_restore_activation:/activation
+      - ../backups:/backups:ro
+    secrets:
+      - backup_hmac_key
+      - security_context_key
+      - home-mcp-delivery-key
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  bootstrap-activation:
+    build:
+      context: ../../..
+      dockerfile: apps/family-pwa/deploy/Dockerfile
+    profiles: ["operations"]
+    network_mode: none
+    command: ["python", "-m", "family_pwa.bootstrap_activation"]
+    environment:
+      HOME_PWA_ACTIVATION_BOOTSTRAP: "1"
+      HOME_PWA_ACTIVATION_MARKER: /activation/current.json
+      HOME_PWA_DATA_DIR: /data
+      HOME_MCP_SECURITY_DATABASE: /security/security.sqlite3
+      HOME_MCP_SECURITY_DELIVERY_DATABASE: /delivery/delivery.sqlite3
+      HOME_MCP_SECURITY_POLICY_FILE: /security/policy.json
+      HOME_MCP_SECURITY_CONTEXT_KEY_FILE: /run/secrets/security_context_key
+      HOME_MCP_SECURITY_DELIVERY_KEY_FILE: /run/secrets/home-mcp-delivery-key
+    volumes:
+      - family_pwa_data:/data
+      - family_security_data:/security
+      - family_delivery_data:/delivery
+      - family_restore_activation:/activation
+      - ../config/security-policy.json:/security/policy.json:ro
+    secrets:
+      - security_context_key
+      - home-mcp-delivery-key
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  family_pwa_data:
+  family_security_data:
+  family_delivery_data:
+  family_restore_activation:
+  tailscale_state:
+
+networks:
+  tailnet-ingress:
+    internal: true
+  app-private:
+    internal: true
+  app-egress:
+  tailscale-control:
+  email-worker-private:
+    internal: true
+  email-worker-egress:
+
+secrets:
+  openai_api_key:
+    file: ../config/openai_api_key.txt
+  security_context_key:
+    file: ../config/security_context_key.bin
+  home-mcp-delivery-key:
+    file: ../config/home-mcp-delivery-key
+  home-mcp-delivery-recipients:
+    file: ../config/home-mcp-delivery-recipients.json
+  home-mcp-agentmail-api-key:
+    file: ../config/home-mcp-agentmail-api-key
+  backup_hmac_key:
+    file: ../config/backup_hmac_key.bin
+  home-mcp-ingress-keyring:
+    file: ../config/home-mcp-ingress-keyring.json
+  tailscale-auth-key:
+    file: ../config/tailscale-auth-key

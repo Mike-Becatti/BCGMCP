@@ -1,0 +1,107 @@
+# One approved delivery batch; use with the existing home-family-pwa project.
+name: home-family-pwa
+services:
+  email-worker:
+    image: home-family-pwa-delivery-once:local
+    build:
+      context: ../../..
+      dockerfile: apps/family-pwa/deploy/Dockerfile
+    profiles: [delivery]
+    restart: "no"
+    command: [python, -m, family_pwa.verified_start, email-worker, --once]
+    environment:
+      HOME_PWA_ACTIVATION_MARKER: /activation/current.json
+      HOME_MCP_SECURITY_EMAIL_WORKER_ENVIRONMENT: production
+      HOME_MCP_SECURITY_DELIVERY_DATABASE: /security/delivery.sqlite3
+      HOME_MCP_SECURITY_DELIVERY_KEY_FILE: /run/secrets/home-mcp-delivery-key
+      HOME_MCP_SECURITY_DELIVERY_RECIPIENTS_FILE: /run/secrets/home-mcp-delivery-recipients.json
+      HOME_MCP_SECURITY_EMAIL_PROVIDER: home_mcp_server.security.agentmail_delivery:create_agentmail_email_provider
+      HOME_MCP_AGENTMAIL_INBOX_ID: "${HOME_MCP_AGENTMAIL_INBOX_ID:?set approved sender in ignored deployment configuration}"
+      HOME_MCP_AGENTMAIL_API_KEY_FILE: /run/secrets/home-mcp-agentmail-api-key
+      HOME_MCP_AGENTMAIL_TIMEOUT_SECONDS: "10"
+      HOME_MCP_SECURITY_EMAIL_WORKER_CONCURRENCY: "1"
+      HTTPS_PROXY: http://email-egress-proxy:3128
+      NO_PROXY: ""
+    volumes:
+      - family_delivery_data:/security
+      - family_restore_activation:/activation:ro
+    secrets:
+      - home-mcp-delivery-key
+      - source: first-login-recipient
+        target: home-mcp-delivery-recipients.json
+      - home-mcp-agentmail-api-key
+    networks: [email-worker-private]
+    read_only: true
+    tmpfs: ["/tmp:size=32m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      disable: true # One batch exits; verified_start and canonical factory validate before dispatch.
+  email-egress-proxy:
+    build:
+      context: ../../..
+      dockerfile: apps/family-pwa/deploy/Dockerfile.email-egress-proxy
+    restart: unless-stopped
+    command: [python, -m, family_pwa.email_egress_proxy]
+    networks:
+      email-worker-private: {}
+      email-worker-egress:
+        gw_priority: 1
+    read_only: true
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, python, -m, family_pwa.email_egress_proxy, --health]
+      interval: 10s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+  delivery-reconciler:
+    image: home-family-pwa-delivery-once:local
+    profiles: [delivery]
+    restart: "no"
+    command: [python, -m, family_pwa.verified_start, delivery-reconciler, --once]
+    network_mode: none
+    environment:
+      HOME_PWA_ACTIVATION_MARKER: /activation/current.json
+      HOME_MCP_SECURITY_DATABASE: /security/security.sqlite3
+      HOME_MCP_SECURITY_DELIVERY_DATABASE: /delivery/delivery.sqlite3
+      HOME_MCP_SECURITY_POLICY_FILE: /security/policy.json
+      HOME_MCP_SECURITY_CONTEXT_KEY_FILE: /run/secrets/security_context_key
+      HOME_MCP_SECURITY_DELIVERY_KEY_FILE: /run/secrets/home-mcp-delivery-key
+    volumes:
+      - family_security_data:/security
+      - family_delivery_data:/delivery
+      - family_restore_activation:/activation:ro
+      - ../config/security-policy.json:/security/policy.json:ro
+    secrets: [security_context_key, home-mcp-delivery-key]
+    read_only: true
+    tmpfs: ["/tmp:size=32m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      disable: true
+volumes:
+  family_security_data:
+    external: true
+    name: home-family-pwa_family_security_data
+  family_delivery_data:
+    external: true
+    name: home-family-pwa_family_delivery_data
+  family_restore_activation:
+    external: true
+    name: home-family-pwa_family_restore_activation
+networks:
+  email-worker-private:
+    internal: true
+  email-worker-egress:
+secrets:
+  security_context_key:
+    file: ../config/security_context_key.bin
+  home-mcp-delivery-key:
+    file: ../config/home-mcp-delivery-key
+  first-login-recipient:
+    file: ../config/home-mcp-first-login-recipient.json
+  home-mcp-agentmail-api-key:
+    file: ../config/home-mcp-agentmail-api-key

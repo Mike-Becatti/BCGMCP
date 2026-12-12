@@ -12,11 +12,11 @@ from tests.test_stdio import McpProcess, PROJECT_ROOT
 
 
 class OfficialStdioTests(unittest.TestCase):
-    def start(self, access="read-only", upstream_access="read-write", broken=False, command=None):
+    def start(self, access="read-only", upstream_access="read-write", broken=False, command=None, timeout_seconds=2):
         environment = os.environ.copy()
         environment.update({
             "HOME_MCP_YNAB_BACKEND": "official", "HOME_MCP_YNAB_ACCESS": access,
-            "SYNTHETIC_ACCESS": upstream_access, "HOME_MCP_YNAB_TIMEOUT_SECONDS": "2",
+            "SYNTHETIC_ACCESS": upstream_access, "HOME_MCP_YNAB_TIMEOUT_SECONDS": str(timeout_seconds),
             "HOME_MCP_YNAB_BRIDGE_COMMAND": json.dumps(command or (
                 [sys.executable, "-c", "raise SystemExit(1)"] if broken else
                 [sys.executable, str(Path(__file__).with_name("synthetic_mcp.py"))])),
@@ -74,10 +74,13 @@ class OfficialStdioTests(unittest.TestCase):
         self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close(), thread.join(timeout=2)))
         peer = self.start("read-write", command=[node, str(bridge),
                           f"http://127.0.0.1:{httpd.server_port}/mcp", "--allow-http",
-                          "--no-oauth", "--transport", "http-only", "--silent"])
+                          "--no-oauth", "--transport", "http-only", "--silent"],
+                          # Include Node/module startup time on a busy development host.
+                          timeout_seconds=10)
         arguments = {"memo": "Offline test only", "amount": -12.5}
         result = peer.request(1, "tools/call", {"name": "ynab_create_transaction", "arguments": arguments})["result"]
-        self.assertEqual(result["structuredContent"], arguments)
+        self.assertFalse(result.get("isError", False), result)
+        self.assertEqual(result.get("structuredContent"), arguments)
         mutations = [r for r in requests if r.get("method") == "tools/call"]
         self.assertEqual(len(mutations), 1)
         self.assertEqual(mutations[0]["params"]["name"], "create_transaction")

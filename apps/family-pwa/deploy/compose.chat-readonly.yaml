@@ -1,0 +1,36 @@
+# Overlay compose.login.yaml; replace ONLY app after review. No bootstrap or workers.
+name: home-family-pwa
+services:
+  app:
+    image: home-family-pwa-chat-readonly:local
+    environment:
+      HOME_PWA_MODE: chat
+      HOME_PWA_TOOL_ACCESS: todoist-view-only
+      HOME_PWA_MAX_TOOL_ROUNDS: "3"
+      HOME_PWA_MODEL_MAX_OUTPUT_TOKENS: "1024"
+      HOME_PWA_MODEL_MAX_INPUT_BYTES: "32000"
+      HOME_PWA_MODEL_TIMEOUT_SECONDS: "30"
+      HOME_PWA_MODEL_REQUEST_LIMIT: "12"
+      HOME_PWA_CHAT_CONCURRENCY: "1"
+      OPENAI_API_KEY_FILE: /run/secrets/openai_api_key
+      OPENAI_MODEL: "${OPENAI_MODEL:?retain the reviewed model in ignored deployment configuration}"
+      HOME_MCP_PROFILE: family
+      HOME_MCP_SECURITY_FACTORY: home_mcp_server.security.factories:create_mcp_security_runtime
+      HOME_MCP_TODOIST_TOKEN_FILE: /run/secrets/todoist_api_token
+      HOME_MCP_TODOIST_PROJECT_ID: "${HOME_MCP_TODOIST_PROJECT_ID:?set the existing locked project ID}"
+      HOME_MCP_TODOIST_PROJECT_NAME: "${HOME_MCP_TODOIST_PROJECT_NAME:-BCG Daily Routines}"
+      HOME_MCP_TODOIST_ACCESS: read-only
+      HOME_MCP_TODOIST_TIMEOUT_SECONDS: "10"
+    secrets:
+      - openai_api_key
+      - todoist_api_token
+    networks:
+      - app-private
+      - app-egress
+networks:
+  app-egress: {}
+secrets:
+  openai_api_key:
+    file: ../config/openai_api_key.txt
+  todoist_api_token:
+    file: ../config/todoist_api_token.txt

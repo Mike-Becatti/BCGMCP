@@ -1,0 +1,74 @@
+name: home-family-pwa-network-drill
+
+x-synthetic-service: &synthetic-service
+  image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+
+services:
+  synthetic-app:
+    <<: *synthetic-service
+    command: ["python", "-m", "http.server", "8080"]
+    networks:
+      - app-private
+
+  synthetic-ingress-proxy:
+    <<: *synthetic-service
+    command: ["python", "-m", "http.server", "8081"]
+    networks:
+      - tailnet-ingress
+      - app-private
+
+  synthetic-tailscale:
+    <<: *synthetic-service
+    command: ["python", "-m", "http.server", "443"]
+    networks:
+      - tailnet-ingress
+
+  email-egress-proxy:
+    build:
+      context: ../../..
+      dockerfile: apps/family-pwa/deploy/Dockerfile.email-egress-proxy
+    command: ["python", "-m", "family_pwa.email_egress_proxy"]
+    environment:
+      HOME_PWA_EMAIL_PROXY_HOST: 0.0.0.0
+      HOME_PWA_EMAIL_PROXY_PORT: "3128"
+    networks:
+      email-worker-private: {}
+      email-worker-egress:
+        gw_priority: 1
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  network-probe:
+    build:
+      context: ../../..
+      dockerfile: apps/family-pwa/deploy/Dockerfile
+    command: ["python", "-m", "family_pwa.network_isolation_probe", "--help"]
+    environment:
+      HOME_PWA_ENV: test
+      HOME_PWA_NETWORK_DRILL: "1"
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    networks:
+      - email-worker-private
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  tailnet-ingress:
+    internal: true
+  app-private:
+    internal: true
+  email-worker-private:
+    internal: true
+  email-worker-egress:

@@ -4,10 +4,17 @@ param(
 
 $ErrorActionPreference = "Stop"
 Set-Location -LiteralPath $PSScriptRoot
+$profileName = if ($env:HOME_MCP_PROFILE) { $env:HOME_MCP_PROFILE } else { "owner" }
+if ($profileName -notin @("owner", "family")) { throw "HOME_MCP_PROFILE must be owner or family." }
+[Environment]::SetEnvironmentVariable("HOME_MCP_PROFILE", $profileName, "Process")
+if ($profileName -eq "family") {
+    [Environment]::SetEnvironmentVariable("YNAB_PAT", $null, "Process")
+}
 
 # Load only allowlisted Home MCP integration settings from the ignored local .env file.
 # Values are treated as literal text; the file is never executed as PowerShell.
 $integrationEnvironmentNames = @(
+    "YNAB_TIMEOUT_SECONDS",
     "HOME_MCP_TRELLO_API_KEY",
     "HOME_MCP_TRELLO_TOKEN",
     "HOME_MCP_TRELLO_BOARD_SHORT_LINK",
@@ -45,7 +52,10 @@ if ($env:HOME_MCP_SKIP_LOCAL_ENV_FILE -ne "1" -and (Test-Path -LiteralPath $loca
     }
 }
 
-$moduleName = if ($Gateway) { "home_mcp_server.local_gateway" } else { "home_mcp_server" }
+if ($Gateway) {
+    [Console]::Error.WriteLine("-Gateway is deprecated: YNAB now runs inside Home MCP over stdio; no listener is started.")
+}
+$moduleName = "home_mcp_server"
 
 $pythonCommand = Get-Command python.exe -ErrorAction SilentlyContinue
 if ($pythonCommand) {

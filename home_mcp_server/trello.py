@@ -272,6 +272,7 @@ class TrelloReadClient:
     def set_check_item(self, card_id: str, check_item_id: str, checked: bool) -> dict[str, Any]:
         self._require_write()
         self._assert_card_on_board(card_id)
+        self._assert_check_item_on_card(card_id, check_item_id)
         item = self._request(
             "PUT",
             f"/cards/{card_id}/checkItem/{check_item_id}",
@@ -304,6 +305,16 @@ class TrelloReadClient:
         value = self._get(f"/checklists/{checklist_id}", {"fields": "id,idBoard,idCard"})
         if not isinstance(value, dict) or value.get("idBoard") != self._board_id():
             raise TrelloError("Access denied: checklist is not on the configured Home board.")
+
+    def _assert_check_item_on_card(self, card_id: str, check_item_id: str) -> None:
+        _trello_id(card_id, "card_id")
+        _trello_id(check_item_id, "check_item_id")
+        value = self._get(
+            f"/cards/{card_id}/checkItem/{check_item_id}",
+            {"fields": "id"},
+        )
+        if not isinstance(value, dict) or value.get("id") != check_item_id:
+            raise TrelloError("trello.scope_mismatch reason=check_item_card")
 
     def _require_write(self) -> None:
         if not self.write_enabled:
@@ -339,10 +350,9 @@ class TrelloReadClient:
             with urlopen(request, timeout=self._settings.timeout_seconds) as response:
                 payload = json.loads(response.read().decode("utf-8"))
         except HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise TrelloError(f"Trello returned HTTP {exc.code}: {detail}") from exc
+            raise TrelloError(f"trello.upstream_http_error status={exc.code}") from exc
         except URLError as exc:
-            raise TrelloError(f"Trello is unavailable: {exc.reason}") from exc
+            raise TrelloError("trello.upstream_unavailable") from exc
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise TrelloError("Trello returned an invalid JSON response.") from exc
         return payload

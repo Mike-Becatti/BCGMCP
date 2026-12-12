@@ -1,8 +1,9 @@
 # Home MCP Server
 
-A personal Home MCP Server that runs locally over stdio. The active default backend
-is the existing `ynab-local-api`, using its PAT configuration. It exposes exactly three
-read tools: `ynab_list_plans`, `ynab_list_categories`, and `ynab_get_month_summary`.
+A personal Home MCP Server that runs locally over stdio. YNAB now connects directly
+to its official HTTPS API inside the MCP process. No separate gateway, local listener,
+or external checkout is required. The owner profile exposes exactly three YNAB reads:
+`ynab_list_plans`, `ynab_list_categories`, and `ynab_get_month_summary`.
 
 Optional integrations add board-locked Trello tools and project-locked Todoist tools.
 
@@ -76,190 +77,123 @@ the fixed project ID; every write verifies the project name and verifies any sup
 task belongs to that project before mutation. `HOME_MCP_TODOIST_ACCESS` defaults to
 `read-only`; write tools are registered only when it is explicitly `read-write`.
 
-## My Budget-only lock
+## YNAB: one process, My Budget only
 
-`ynab-scope.json` pins the verified **My Budget** plan by its exact ID. Both Home MCP
-and the loopback gateway enforce this policy. Plan listing returns only that plan's
-summary. Omitted IDs and legacy `last-used`/`default` aliases always resolve to the
-pinned ID; explicit other IDs are rejected before YNAB is called. Tool schemas
-advertise only the pinned ID. A missing or invalid policy denies access.
+The YNAB integration is owned under `home_mcp_server/integrations/ynab/`.
+`ynab-scope.json` remains in its original location and pins **My Budget** by exact ID.
+Plan listing reads only that plan and returns summary metadata; category and month
+reads also resolve to that ID. Other plan IDs and arbitrary routes are rejected before
+network access. Missing/invalid policy denies access. Only GET is implemented, and
+redirects are rejected. HTTP error bodies and credential values are never returned.
 
-The gateway also rejects all routes outside the plan-summary, category and month
-reads. Its source `.env` and the existing API checkout are unchanged. The underlying
-PAT may have broader YNAB account permissions; these restrictions are enforced by
-our MCP/gateway layer. Treat the scope file as trusted owner configuration.
+The PAT may have broader account permissions; the MCP integration enforces the plan
+and operation restrictions. Financial tools remain personal-only until approved
+per-user authorization exists. Trello/Todoist write settings never enable YNAB writes.
 
-The experimental official backend is disabled in the production entry point while
-this lock is enforced. Its transport tests run in isolation and cannot bypass the
-production restriction.
+## Startup profiles
 
-**Local live verification (December 10, 2026): passed.** Tested initialization, the
-three-tool read-only catalog, live plans, categories, current-month summary, signed
-Available formatting, local rejection of an unregistered write tool, and a final ping
-through `run.ps1`. Financial results and credentials were omitted from test output.
-The gateway was started with all write methods disabled on `127.0.0.1:8765`.
-
-**Optional official MCP backend: blocked at OAuth registration.**
-YNAB rejected the installed `mcp-remote` bridge with HTTP 400,
-`invalid_redirect_uri`: `Redirect URI is not an allowed MCP client`.
-Synthetic transport tests pass, but this custom bridge has not authenticated with
-YNAB. The advertised dynamic-registration endpoint does not imply that arbitrary
-MCP clients are accepted. This requires YNAB accepting this client's callback or a
-separately chosen integration route; do not reuse another client's registration or
-tokens. No budget data was accessed in that OAuth attempt. The local PAT backend
-subsequently passed live reads as described above.
-
-Financial tools remain personal-only. Shared family registration requires separately
-implemented and approved per-user authorization. The upstream OAuth identity belongs
-to the person running this process, not to each downstream caller. The same applies
-to the local gateway's PAT.
-
-## Requirements
-
-- Python 3.10 or newer
-- Existing `ynab-local-api` source and its configured `.env` with `YNAB_PAT`
-- Node.js 20+ and npm only for the optional official OAuth bridge
-
-No third-party Python packages are required for local API mode.
-
-## Run
-
-Start the gateway from this project directory in one terminal:
-
-```powershell
-.\run.ps1 -Gateway
-```
-
-Then configure your MCP client to launch `powershell.exe -NoProfile -ExecutionPolicy Bypass -File run.ps1`
-without `-Gateway`. The launcher sets this project as its working directory. A
-credential-free config example is in `examples/mcp-client.json`. This server is now
-registered in the owner's Codex configuration as `home`, with `local-api` and
-`read-only` explicitly set; no PAT is stored in that registration. The launcher uses an available Python
-installation, with this machine's Azure CLI Python as a fallback.
-
-`-Gateway` imports the existing source without changing it or writing bytecode there,
-loads its PAT inside the gateway process, forces loopback port 8765 and the official
-YNAB HTTPS API, and rejects POST/PUT/PATCH/DELETE. Do not start a second gateway if
-port 8765 is already occupied. Stop the foreground gateway with Ctrl+C when finished.
-
-`YNAB_LOCAL_API_DIRECTORY` overrides the existing source/config location (default:
-`C:\Users\mbeca\Documents\Personal Project\ynab-local-api`). Home MCP loads only
-`LOCAL_API_KEY` from that directory's `.env` when required, or uses an explicit
-`YNAB_LOCAL_API_KEY`. The MCP process does not load or forward `YNAB_PAT`.
-
-For an alternate running gateway, set `YNAB_LOCAL_API_URL` (HTTP loopback only) and
-the corresponding `YNAB_LOCAL_API_KEY`. `YNAB_LOCAL_API_TIMEOUT_SECONDS` defaults to 10.
-
-## Optional official MCP backend
-
-The npm lockfile pins the OAuth bridge (`mcp-remote` 0.18.1) and its dependencies.
-This backend is experimental and currently blocked by YNAB's client registration:
-
-```powershell
-npm ci --ignore-scripts
-$env:HOME_MCP_YNAB_BACKEND = 'official'
-$env:HOME_MCP_YNAB_ACCESS = 'read-only'
-.\run.ps1
-```
-
-On first tool discovery/call, Home MCP starts the bridge. The bridge handles YNAB
-OAuth sign-in and refresh. Choose a default plan and access permission on YNAB's
-authorization screen. No PAT is needed. The bridge temporarily opens a loopback
-OAuth callback listener on `127.0.0.1`; Home MCP itself uses stdio.
-
-The bridge stores OAuth credentials in its user-local `~/.mcp-auth` cache by default.
-Keep that cache private; do not enable bridge debug logging or share it. No sign-in
-was performed or credential cache read during this implementation.
-
-## Access modes
-
-These access settings apply only to the optional `official` backend. The active
-`local-api` backend is always read-only, regardless of `HOME_MCP_YNAB_ACCESS`.
-
-| Local setting | Tools exposed |
+| Environment setting | Behavior |
 |---|---|
-| `HOME_MCP_YNAB_ACCESS=read-only` (default) | Documented read tools returned by YNAB |
-| `HOME_MCP_YNAB_ACCESS=read-write` | Documented read/write tools returned by YNAB |
+| `HOME_MCP_PROFILE=owner` (default) | Personal YNAB client plus independently configured Trello/Todoist |
+| `HOME_MCP_PROFILE=family` | No YNAB credential/scope loading or client; no `ynab_*` schemas; YNAB calls rejected locally |
 
-To enable writes, set the local setting and authorize **read and write** in YNAB:
+Unknown profile values fail closed. The family PWA explicitly launches its subprocess
+with `HOME_MCP_PROFILE=family` and retains its own YNAB omission/rejection layer.
+Trello and Todoist are each optional and retain their separate scope and access settings.
+A family process can run with neither configured, or with either/both.
+
+The PowerShell launcher clears an inherited `YNAB_PAT` in family mode and never opens
+the YNAB-specific credential file. Direct Python family startup does not import the
+YNAB implementation, call its settings/credential loader, or construct its client.
+The family entry-point test blocks YNAB imports, environment access, and configuration
+file reads while checking initialization, the tool catalog, and forged YNAB calls.
+
+## Setup and run
+
+Python 3.10+ is the only requirement for the active integrations. No runtime Python
+dependencies, npm packages, gateway service, scheduled task, or listening port are needed.
+
+Owner credential options:
+
+- Set `YNAB_PAT` in the owner process environment; or
+- Put `YNAB_PAT=...` in `config/ynab/.env`, which Git ignores. A names-only example is
+  `config/ynab/.env.example`. Do not put the PAT in the shared root `.env`, chat,
+  command arguments, or the scope file.
+
+The configured PAT was migrated into `config/ynab/.env` without displaying it.
+The old API checkout and its credential file were left unchanged. This is a one-time
+migration only: normal runtime neither reads nor imports anything from the old checkout.
+The optional migration helper is `tools/ynab/migrate_legacy_credentials.py`.
+
+Launch Home MCP:
 
 ```powershell
-$env:HOME_MCP_YNAB_ACCESS = 'read-write'
 .\run.ps1
 ```
 
-Changing the local setting cannot expand a read-only YNAB grant. Restart Home MCP
-after changing local access. To change the YNAB permission, revoke the connection in
-YNAB and reconnect through the OAuth bridge.
+For family use:
 
-Allowed reads cover plans, accounts, current month, category history, months,
-transactions, scheduled transactions, payee search/activity and YNAB guidance.
-Allowed writes cover current-month assignments/target snoozing, category creation
-and updates, category-group updates, transaction creation/updates, and scheduled
-transaction creation/updates. Unknown future tools are blocked until reviewed.
+```powershell
+$env:HOME_MCP_PROFILE = 'family'
+.\run.ps1
+```
 
-Writes execute when a caller invokes an enabled tool. This prototype does not add
-its own human confirmation screen; configure client confirmation as desired. Calls
-are forwarded once, without automatic retries. After an ambiguous write failure,
-inspect YNAB before retrying.
+Codex's existing `home` registration continues to work. The old
+`HOME_MCP_YNAB_BACKEND=local-api` value is now a compatibility alias for `direct`;
+it does not contact loopback. New configurations can use `direct` explicitly.
+`examples/mcp-client.json` is credential-free. `YNAB_TIMEOUT_SECONDS` defaults to 30.
 
-## Credential-free synthetic example
+The existing `run.ps1`, `python -m home_mcp_server`, and live-check entry point remain.
+`run.ps1 -Gateway` and `python -m home_mcp_server.local_gateway` are deprecated aliases
+that launch the same stdio MCP process and print a warning to stderr. They no longer
+start an HTTP server. No gateway startup/supervision is needed.
 
-Tests launch the real `run.ps1` stdio entry point with synthetic upstream peers:
+The old `YNAB_LOCAL_API_*` settings are retired and ignored by the direct transport.
+Remove them from local launch configurations when convenient. Production requests
+always use `https://api.ynab.com/v1`.
+
+## Verification
+
+Credential-free automated tests:
 
 ```powershell
 & 'C:\Program Files\Microsoft SDKs\Azure\CLI2\python.exe' -W error -m unittest discover -v
 ```
 
-Tests cover both access modes, pagination, schema/argument/result preservation,
-signed Available values, upstream authorization restrictions, unknown tools and
-disconnection. No live budget data is read or written. Live OAuth, refresh and the
-authenticated live tool schemas still require verification after user sign-in.
-One integration test runs the installed `mcp-remote` bridge against a synthetic
-HTTP MCP server in isolation; it is skipped if Node.js or the installed package is absent.
+Tests cover real stdio startup, the owner/family profiles, no YNAB loading in family
+mode, independently optional integrations, fixed GET routes/headers, redirect rejection,
+error redaction, missing credentials, cross-plan denial, and signed Available values.
+Synthetic upstream HTTP is accepted only with the exact non-secret
+`synthetic-ynab-only` fixture token; a real PAT cannot be sent to a test endpoint.
 
-An opt-in live check runs through the same launcher and explicitly selects the local
-read-only backend. It reads plans, categories and the current month, verifies signed
-Available formatting, and checks that an unknown write tool is rejected locally.
-It prints status, not financial results:
-
-```powershell
-& 'C:\Program Files\Microsoft SDKs\Azure\CLI2\python.exe' tools/verify_ynab_readonly.py
-```
-
-Use `--backend official` only to explicitly test the optional OAuth route; it currently
-reproduces the registration rejection above.
-
-To verify the actual saved Codex registration rather than a separately supplied
-launcher configuration:
+Opt-in live owner check through the saved Codex registration:
 
 ```powershell
 & 'C:\Program Files\Microsoft SDKs\Azure\CLI2\python.exe' tools/verify_ynab_readonly.py --registered
 ```
 
-That registered-launcher live check passed December 10, 2026. The current chat's
-tool catalog did not yet contain `home` immediately after registration; refresh the
-MCP connection in Settings > MCP servers > Restart before the in-chat tool check.
+This checks only the YNAB catalog even when Trello/Todoist tools are registered.
+It verifies My Budget-only listing, categories, current-month summary, signed Available
+formatting, cross-plan denials, rejection of unknown write tools and a final ping.
+Financial payloads are omitted. On December 11, 2026, this passed with no listener on
+port 8765, demonstrating that the legacy gateway is no longer needed.
 
-## Advanced settings and legacy gateway
+After a code update, use the **Refresh** icon beside `home` in Codex's MCP settings to
+replace an already-running old worker. A saved-launcher test does not refresh that worker.
 
-`HOME_MCP_YNAB_TIMEOUT_SECONDS` defaults to 180 (maximum 600).
-`HOME_MCP_YNAB_BRIDGE_COMMAND` is a JSON argument array for a trusted replacement
-stdio bridge, primarily for offline tests. Never accept configuration from tool
-arguments or remote callers. stdout contains protocol messages only.
+## Disabled official MCP experiment
 
-`HOME_MCP_YNAB_BACKEND` defaults to `local-api`. Setting `official` explicitly selects
-the experimental OAuth bridge; no fallback switches authentication automatically.
+The official hosted YNAB MCP bridge remains disabled in the production entry point.
+Its OAuth registration rejected our custom callback (`invalid_redirect_uri`).
+Its isolated synthetic tests are retained, but it cannot bypass the plan lock or family
+profile. Node/npm dependencies are needed only for those legacy experiment tests.
 
-## Sources and verification
+## Ownership and shared wiring
 
-- [YNAB MCP contract and access modes](https://api.ynab.com/#mcp-server)
-- [YNAB connection and permission guide](https://support.ynab.com/en_us/mcp-S1wvNaXAMe)
-- [mcp-remote OAuth bridge](https://github.com/punkpeye/mcp-remote)
-- [Todoist API v1](https://developer.todoist.com/api/v1/)
-- [Todoist OpenAPI specification](https://developer.todoist.com/openapi.json)
+YNAB transport, credentials and scope belong to `home_mcp_server/integrations/ynab/`;
+the root `plan_scope.py` module is a compatibility shim. The root server and launcher
+are shared wiring coordinated through **Plan home MCP server**. This consolidation
+does not modify Trello/Todoist implementation files or `apps/family-pwa/`.
 
-Public YNAB discovery verified December 10, 2026: resource `https://api.ynab.com/mcp`,
-authorization server `https://app.ynab.com`, scope `mcp`, dynamic registration at
-`https://app.ynab.com/oauth/register`, authorization-code/refresh grants and S256 PKCE.
-The read/write permission choice happens at YNAB consent, not through a guessed scope.
+Sources: [YNAB API](https://api.ynab.com/),
+[Todoist API v1](https://developer.todoist.com/api/v1/).

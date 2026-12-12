@@ -1,0 +1,84 @@
+{
+  "household": {
+    "id": "00000000-0000-4000-8000-000000000010",
+    "name": "Synthetic Household",
+    "policy_version": 3
+  },
+  "members": [
+    {
+      "principal_id": "00000000-0000-4000-8000-000000000001",
+      "membership_id": "00000000-0000-4000-8000-000000000011",
+      "login": "alpha@example.com",
+      "display_name": "Person Alpha",
+      "role": "super_admin",
+      "session_version": 1,
+      "active": true,
+      "tailscale_subject": "user:synthetic-alpha",
+      "tailscale_login": "alpha@tailnet.example"
+    },
+    {
+      "principal_id": "00000000-0000-4000-8000-000000000002",
+      "membership_id": "00000000-0000-4000-8000-000000000012",
+      "login": "beta@example.com",
+      "display_name": "Person Beta",
+      "role": "adult_member",
+      "session_version": 1,
+      "active": true,
+      "tailscale_subject": "user:synthetic-beta",
+      "tailscale_login": "beta@tailnet.example"
+    }
+  ],
+  "person_labels": [
+    {"label": "Person Alpha", "principal_id": "00000000-0000-4000-8000-000000000001"},
+    {"label": "Person Beta", "principal_id": "00000000-0000-4000-8000-000000000002"},
+    {"label": "Person Gamma", "principal_id": null}
+  ],
+  "descriptors": [
+    {
+      "descriptor_id": "home-mcp.todoist_get_daily_routines_snapshot",
+      "descriptor_version": 1,
+      "tool_name": "todoist_get_daily_routines_snapshot",
+      "action": "view",
+      "operation": "todoist.project.snapshot",
+      "resource_type": "todoist.project",
+      "resource_id": "synthetic-project123",
+      "risk_class": "standard",
+      "connector_audience": "todoist"
+    },
+    {
+      "descriptor_id": "home-mcp.todoist_list_daily_routines",
+      "descriptor_version": 1,
+      "tool_name": "todoist_list_daily_routines",
+      "action": "view",
+      "operation": "todoist.task.list",
+      "resource_type": "todoist.task",
+      "resource_id": "collection:synthetic-project123",
+      "collection_id": "synthetic-project123",
+      "target_scope": "self_collection",
+      "risk_class": "standard",
+      "connector_audience": "todoist"
+    }
+  ],
+  "rules": [
+    {
+      "id": "00000000-0000-4000-8000-000000000021",
+      "effect": "allow",
+      "action": "view",
+      "operation": "todoist.task.list",
+      "resource_type": "todoist.task",
+      "principal_id": "00000000-0000-4000-8000-000000000001",
+      "collection_id": "synthetic-project123",
+      "ownership_scope": "self"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000022",
+      "effect": "allow",
+      "action": "view",
+      "operation": "todoist.task.list",
+      "resource_type": "todoist.task",
+      "principal_id": "00000000-0000-4000-8000-000000000002",
+      "collection_id": "synthetic-project123",
+      "ownership_scope": "self"
+    }
+  ]
+}

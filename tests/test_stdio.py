@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import subprocess
+import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,14 +21,14 @@ class SyntheticYnabHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         type(self).requests.append(("GET", self.path))
         responses: dict[str, dict[str, Any]] = {
-            "/ynab/plans/plan-1": {"data": {"plan": {"id": "plan-1", "name": "Synthetic plan"}}},
-            "/ynab/plans": {
+            "/plans/plan-1": {"data": {"plan": {"id": "plan-1", "name": "Synthetic plan"}}},
+            "/plans": {
                 "data": {
                     "plans": [{"id": "plan-1", "name": "Synthetic plan"}],
                     "default_plan": {"id": "plan-1", "name": "Synthetic plan"},
                 }
             },
-            "/ynab/plans/plan-1/categories": {
+            "/plans/plan-1/categories": {
                 "data": {
                     "category_groups": [
                         {
@@ -39,7 +40,7 @@ class SyntheticYnabHandler(BaseHTTPRequestHandler):
                     "server_knowledge": 7,
                 }
             },
-            "/ynab/plans/plan-1/months/2026-12-01": {
+            "/plans/plan-1/months/2026-12-01": {
                 "data": {
                     "month": {
                         "month": "2026-12-01",
@@ -86,14 +87,24 @@ class SyntheticYnabHandler(BaseHTTPRequestHandler):
 
 
 class McpProcess:
-    def __init__(self, upstream_url: str, extra_environment: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        upstream_url: str,
+        extra_environment: dict[str, str] | None = None,
+        gateway_alias: bool = False,
+        omit_profile: bool = False,
+    ) -> None:
         environment = os.environ.copy()
         environment["HOME_MCP_YNAB_BACKEND"] = "local-api"
+        if omit_profile:
+            environment.pop("HOME_MCP_PROFILE", None)
+        else:
+            environment["HOME_MCP_PROFILE"] = "owner"
         environment["HOME_MCP_YNAB_SCOPE_FILE"] = str(PROJECT_ROOT / "tests/fixtures/ynab-scope.json")
-        environment["YNAB_LOCAL_API_URL"] = upstream_url
-        environment["YNAB_LOCAL_API_TIMEOUT_SECONDS"] = "0.25"
-        environment.pop("YNAB_LOCAL_API_KEY", None)
-        environment["YNAB_LOCAL_API_KEY"] = ""
+        environment["HOME_MCP_YNAB_SYNTHETIC"] = "1"
+        environment["HOME_MCP_YNAB_TEST_URL"] = upstream_url
+        environment["YNAB_PAT"] = "synthetic-ynab-only"
+        environment["YNAB_TIMEOUT_SECONDS"] = "0.25"
         # Keep this YNAB-only integration test independent from any ignored
         # developer credentials in the workspace's local .env file.
         environment["HOME_MCP_SKIP_LOCAL_ENV_FILE"] = "1"
@@ -108,6 +119,7 @@ class McpProcess:
                 "Bypass",
                 "-File",
                 str(PROJECT_ROOT / "run.ps1"),
+                *(["-Gateway"] if gateway_alias else []),
             ],
             cwd=PROJECT_ROOT,
             env=environment,
@@ -214,9 +226,9 @@ class McpStdioTests(unittest.TestCase):
         self.assertEqual(
             SyntheticYnabHandler.requests,
             [
-                ("GET", "/ynab/plans/plan-1"),
-                ("GET", "/ynab/plans/plan-1/categories"),
-                ("GET", "/ynab/plans/plan-1/months/2026-12-01"),
+                ("GET", "/plans/plan-1"),
+                ("GET", "/plans/plan-1/categories"),
+                ("GET", "/plans/plan-1/months/2026-12-01"),
             ],
         )
 
@@ -229,7 +241,7 @@ class McpStdioTests(unittest.TestCase):
 
         result = self.call_tool(1, "ynab_list_plans", {})
         self.assertTrue(result["isError"])
-        self.assertIn("ynab-local-api is unavailable", result["content"][0]["text"])
+        self.assertIn("YNAB API is unavailable", result["content"][0]["text"])
         self.assertEqual(self.mcp.request(2, "ping")["result"], {})
 
     def test_path_shaping_arguments_are_rejected_before_any_upstream_call(self) -> None:
@@ -253,7 +265,7 @@ class McpStdioTests(unittest.TestCase):
         for index, arguments in enumerate(({}, {"plan_id": "last-used"}, {"plan_id": "default"})):
             result = self.call_tool(index + 1, "ynab_list_categories", arguments)
             self.assertFalse(result["isError"])
-        self.assertEqual(SyntheticYnabHandler.requests, [("GET", "/ynab/plans/plan-1/categories")] * 3)
+        self.assertEqual(SyntheticYnabHandler.requests, [("GET", "/plans/plan-1/categories")] * 3)
 
     def test_tool_schema_advertises_only_the_locked_id(self):
         tools = self.mcp.request(1, "tools/list")["result"]["tools"]
@@ -261,6 +273,61 @@ class McpStdioTests(unittest.TestCase):
             field = tool["inputSchema"]["properties"]["plan_id"]
             self.assertEqual(field["enum"], ["plan-1"])
             self.assertEqual(field["default"], "plan-1")
+
+    def test_family_launcher_requires_canonical_security_factory_before_stdio(self):
+        self.mcp.close()
+        self.mcp = McpProcess(self.upstream_url, {
+            "HOME_MCP_PROFILE": "family", "YNAB_PAT": "",
+            "HOME_MCP_YNAB_SCOPE_FILE": "missing-synthetic-scope.json",
+        })
+        with self.assertRaisesRegex(AssertionError, "HOME_MCP_SECURITY_FACTORY is required"):
+            self.mcp.request(1, "tools/list")
+        self.assertEqual(SyntheticYnabHandler.requests, [])
+
+    def test_family_stdio_verifies_context_and_never_registers_or_dispatches_ynab(self):
+        self.mcp.close()
+        with tempfile.TemporaryDirectory() as directory:
+            self.mcp = McpProcess(self.upstream_url, {
+                "HOME_MCP_PROFILE": "family",
+                "HOME_MCP_SECURITY_FACTORY": (
+                    "tests.runtime_security_factory:create_family_security"
+                ),
+                "HOME_MCP_SECURITY_DATABASE": str(Path(directory) / "security.sqlite3"),
+                "HOME_MCP_TODOIST_TOKEN": "syntheticTodoistToken1234567890",
+                "HOME_MCP_TODOIST_PROJECT_ID": "project123456",
+                "HOME_MCP_TODOIST_PROJECT_NAME": "BCG Daily Routines",
+                "HOME_MCP_TODOIST_ACCESS": "read-only",
+            })
+            denied = self.mcp.request(1, "tools/list")
+            self.assertEqual(denied["error"]["code"], -32602)
+            metadata = {
+                "_meta": {
+                    "com.becatti.bcgmcp/request-context": "synthetic-context-envelope"
+                }
+            }
+            tools = self.mcp.request(2, "tools/list", metadata)["result"]["tools"]
+            names = [tool["name"] for tool in tools]
+            self.assertTrue(names)
+            self.assertTrue(all(name.startswith("todoist_") for name in names))
+            self.assertFalse(any(name.startswith("ynab_") for name in names))
+            forged = self.mcp.request(3, "tools/call", {
+                "name": "ynab_list_plans", "arguments": {}, **metadata,
+            })["result"]
+            self.assertTrue(forged["isError"])
+            self.assertEqual(SyntheticYnabHandler.requests, [])
+
+    def test_deprecated_gateway_flag_runs_same_stdio_server(self):
+        self.mcp.close()
+        self.mcp = McpProcess(self.upstream_url, gateway_alias=True)
+        self.assertFalse(self.call_tool(1, "ynab_list_plans", {})["isError"])
+        self.assertEqual(SyntheticYnabHandler.requests, [("GET", "/plans/plan-1")])
+
+    def test_run_script_preserves_owner_default_when_profile_is_omitted(self):
+        self.mcp.close()
+        self.mcp = McpProcess(self.upstream_url, omit_profile=True)
+        result = self.call_tool(1, "ynab_list_plans", {})
+        self.assertFalse(result["isError"])
+        self.assertEqual(SyntheticYnabHandler.requests, [("GET", "/plans/plan-1")])
 
     def test_todoist_catalog_is_registered_only_when_explicitly_configured(self):
         self.mcp.close()
