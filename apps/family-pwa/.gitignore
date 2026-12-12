@@ -26,6 +26,7 @@ config/.local-secret-stage/
 config/.openai-intake-*/
 config/.tailscale-intake-*/
 config/.provision-intake-*/
+config/.onboarding-publication-*/
 config/tailscale-enrollment-plan.json
 deploy/.env
 backups/
