@@ -177,6 +177,11 @@ class SqliteProposalCoordinator:
         """Authorize a trusted actual resource; never a dispatch or secret permit."""
         return self._prepared().authorize_resource(context, tool_name, resource, now=now)
 
+    def authorize_resources(self, context: RequestContext, tool_name: str, resources: tuple[ResourceRef, ...],
+                            *, now: datetime) -> tuple[ToolAuthorizationResult, ...]:
+        """Audited current VIEW batch; global failures return no decisions."""
+        return self._prepared().authorize_resources(context, tool_name, resources, now=now)
+
     def validate_preflight(self, context: RequestContext, token: str, tool_name: str, intent_arguments: Mapping[str, Any], *, now: datetime) -> PreflightAuthorization:
         return self._prepared().validate_preflight(context, token, tool_name, intent_arguments, now=now)
 

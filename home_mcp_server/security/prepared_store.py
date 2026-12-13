@@ -9,12 +9,13 @@ import hmac
 import json
 import secrets
 from typing import Any, Iterator, Mapping
+import unicodedata
 from uuid import UUID, uuid4
 
 from .kernel import PolicySecurityKernel
 from .models import (
-    Action, AuthorizedToolCall, RequestContext, ResourceRef, ResourceTargetKind,
-    SharingScope, StartupProfile, require_aware,
+    Action, AuthorizationDecision, AuthorizedToolCall, RequestContext, ResourceRef, ResourceTargetKind,
+    SharingScope, StartupProfile, ToolAuthorizationResult, ToolSecurityDescriptor, require_aware,
 )
 from .mutation_plans import (
     CanonicalPreparedMutation, CreatedResourceReceipt, PreflightAuthorization,
@@ -117,6 +118,126 @@ class PreparedMutationService:
         if call is None:
             raise PermissionError("authorization.resource_denied")
         return call
+
+    def _validate_batch_context(self, connection: Any, context: RequestContext, now: datetime) -> None:
+        if type(context) is not RequestContext:
+            raise PermissionError("authorization.batch_invalid")
+        self._validate_context(context, now)
+        household = connection.execute("SELECT status,policy_version FROM households WHERE id=?",
+                                       (str(self.store.config.household_id),)).fetchone()
+        if (context.household_id != self.store.config.household_id or household is None
+                or household["status"] != "active"
+                or household["policy_version"] != self.kernel.policy.snapshot.version):
+            raise PermissionError("authorization.batch_invalid")
+
+    @staticmethod
+    def _validate_batch_resources(context: RequestContext, descriptor: ToolSecurityDescriptor,
+                                  resources: tuple[ResourceRef, ...]) -> None:
+        if type(resources) is not tuple or len(resources) > 256:
+            raise PermissionError("authorization.batch_invalid")
+        def text(value: object, maximum: int = 512) -> bool:
+            return (type(value) is str and 0 < len(value) <= maximum and value == value.strip()
+                    and unicodedata.normalize("NFC", value) == value
+                    and not any(unicodedata.category(c) in {"Cc", "Cf", "Cs"} for c in value))
+        seen = set()
+        for resource in resources:
+            if (type(resource) is not ResourceRef or type(resource.household_id) is not UUID
+                    or resource.household_id != context.household_id
+                    or not text(resource.resource_type) or resource.resource_type != descriptor.resource_type
+                    or not text(resource.resource_id) or resource.resource_id.startswith(("new:", "collection:"))
+                    or resource.target_kind is not ResourceTargetKind.EXISTING
+                    or type(resource.sharing_scope) is not SharingScope
+                    or resource.owner_principal_id is not None and (
+                        type(resource.owner_principal_id) is not UUID or resource.owner_principal_id.int == 0)
+                    or resource.collection_id is not None and not text(resource.collection_id)
+                    or not text(resource.sensitivity, 128)):
+                raise PermissionError("authorization.batch_invalid")
+            key = (resource.household_id, resource.resource_type, resource.collection_id, resource.resource_id)
+            if key in seen:
+                raise PermissionError("authorization.batch_invalid")
+            seen.add(key)
+
+    def _audit_resource_batch(self, connection: Any, context: RequestContext | None,
+                             descriptor: ToolSecurityDescriptor | None, event: str, reason: str,
+                             resource: ResourceRef | None, now: datetime) -> None:
+        connection.execute(
+            "INSERT INTO audit_events(id,household_id,principal_id,session_id,startup_profile,trace_id,"
+            "event_type,tool_name,action,exact_operation,risk_class,resource_type,resource_id,"
+            "decision_code,policy_version,redacted_metadata_json,created_at,purge_after) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (str(uuid4()), str(self.store.config.household_id), str(context.principal_id) if context else None,
+             str(context.session_id) if context else None, StartupProfile.FAMILY.value,
+             context.trace_id if context else str(uuid4()), event, descriptor.tool_name if descriptor else None,
+             descriptor.action.value if descriptor else None, descriptor.operation if descriptor else None,
+             descriptor.risk_class if descriptor else None, resource.resource_type if resource else None,
+             resource.resource_id if resource else None, reason, self.kernel.policy.snapshot.version,
+             "{}", _iso(now), _iso(now + timedelta(days=30))),
+        )
+
+    def authorize_resources(self, context: RequestContext, tool_name: str, resources: tuple[ResourceRef, ...],
+                            *, now: datetime) -> tuple[ToolAuthorizationResult, ...]:
+        """Return current item VIEW decisions only after a durable all-or-nothing audit."""
+        require_aware(now, "now")
+        results = None
+        trusted_context = None
+        descriptor = None
+        with self.store._lock, self.store._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                try:
+                    self._validate_batch_context(connection, context, now)
+                    trusted_context = context
+                    registry, engine = self.kernel.registry, self.kernel.policy
+                    snapshot = engine.snapshot
+                    descriptor = registry.get(tool_name) if type(tool_name) is str and len(tool_name) <= 256 else None
+                    if type(descriptor) is not ToolSecurityDescriptor or type(descriptor.action) is not Action:
+                        descriptor = None
+                        raise PermissionError("authorization.batch_invalid")
+                    if (descriptor.action is not Action.VIEW
+                            or descriptor.requires_prepared_mutation is not False
+                            or descriptor.operation.endswith(".snapshot")
+                            or PolicyEngine._profile_disables(context.startup_profile, descriptor)
+                            or descriptor.required_auth_freshness is not None
+                            and now - context.authenticated_at > descriptor.required_auth_freshness):
+                        raise PermissionError("authorization.batch_invalid")
+                    self._validate_batch_resources(context, descriptor, resources)
+                    decisions = self.kernel.batch_authorize(context, tool_name, resources, now)
+                    self._validate_batch_context(connection, context, now)
+                    if (self.kernel.registry is not registry or registry.get(tool_name) is not descriptor
+                            or self.kernel.policy is not engine or engine.snapshot is not snapshot
+                            or type(decisions) is not tuple or len(decisions) != len(resources)):
+                        raise PermissionError("authorization.batch_invalid")
+                    for decision in decisions:
+                        if (type(decision) is not AuthorizationDecision or type(decision.allowed) is not bool
+                                or type(decision.policy_version) is not int
+                                or decision.policy_version != context.policy_version
+                                or decision.operation != descriptor.operation or decision.risk_class != descriptor.risk_class):
+                            raise PermissionError("authorization.batch_invalid")
+                    results = tuple(ToolAuthorizationResult(decision,
+                        AuthorizedToolCall(context, descriptor, resource, {}, decision) if decision.allowed else None)
+                        for resource, decision in zip(resources, decisions))
+                except PermissionError:
+                    results = None
+                connection.execute("DELETE FROM audit_events WHERE id IN "
+                    "(SELECT id FROM audit_events WHERE purge_after<=? LIMIT 100)", (_iso(now),))
+                if results is None:
+                    self._audit_resource_batch(connection, trusted_context, descriptor,
+                        "resource.batch_denied", "authorization.batch_invalid", None, now)
+                elif not results:
+                    self._audit_resource_batch(connection, trusted_context, descriptor,
+                        "resource.batch_empty", "authorization.batch_empty", None, now)
+                else:
+                    for resource, result in zip(resources, results):
+                        self._audit_resource_batch(connection, trusted_context, descriptor,
+                            "resource.batch_authorized" if result.decision.allowed else "resource.batch_item_denied",
+                            result.decision.reason_code, resource if result.decision.allowed else None, now)
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        if results is None:
+            raise PermissionError("authorization.resource_batch_denied")
+        return results
 
     @contextmanager
     def _transaction(self, context: RequestContext, now: datetime, *, outcome_lease: PreparedProposalLease | None = None,
