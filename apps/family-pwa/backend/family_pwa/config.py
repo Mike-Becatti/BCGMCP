@@ -42,6 +42,7 @@ class Settings:
     model_request_limit: int = 12
     chat_concurrency: int = 1
     google_reads: str = "off"
+    ha_reads: str = "off"
     source_read_spec_file: str | None = None
     mounted_secret_root: str | None = None
 
@@ -90,6 +91,7 @@ class Settings:
             model_request_limit=int(os.getenv("HOME_PWA_MODEL_REQUEST_LIMIT", "12")),
             chat_concurrency=int(os.getenv("HOME_PWA_CHAT_CONCURRENCY", "1")),
             google_reads=os.getenv("HOME_MCP_GOOGLE_READS", "off"),
+            ha_reads=os.getenv("HOME_MCP_HA_READS", "off"),
             source_read_spec_file=os.getenv("HOME_MCP_SOURCE_READ_SPEC_FILE"),
             mounted_secret_root=os.getenv("HOME_MCP_MOUNTED_SECRET_ROOT"),
         )
@@ -99,7 +101,9 @@ class Settings:
     def validate(self) -> None:
         if self.google_reads not in {"off", "read-only"}:
             raise ValueError("HOME_MCP_GOOGLE_READS must be off or read-only.")
-        if self.google_reads == "read-only":
+        if self.ha_reads not in {"off", "read-only"}:
+            raise ValueError("HOME_MCP_HA_READS must be off or read-only.")
+        if "read-only" in (self.google_reads, self.ha_reads):
             if (self.mode != "chat" or self.tool_access != "canonical"
                     or self.security_factory != "home_mcp_server.security.factories:create_pwa_security_gateway"
                     or any(not isinstance(value, str) or not value or not Path(value).is_absolute()

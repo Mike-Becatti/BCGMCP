@@ -27,7 +27,7 @@ from .mcp import McpError, StdioMcpClient
 from .publication import apply_active_publication
 from .security import Actor, SecurityGateway, load_security_gateway, require_csrf_header
 from .tasks import TaskActions
-from .source_reads import SourceReads, SourceView, CalendarRead
+from .source_reads import SourceReads, SourceView, CalendarRead, DeviceSourceView, DeviceRead
 
 
 class ChatRequest(BaseModel):
@@ -78,12 +78,14 @@ def create_app(
     settings = settings or Settings.from_env()
     if settings.google_reads not in {'off', 'read-only'}:
         raise ValueError('HOME_MCP_GOOGLE_READS must be off or read-only.')
-    if settings.google_reads == 'read-only':
+    if settings.ha_reads not in {'off', 'read-only'}:
+        raise ValueError('HOME_MCP_HA_READS must be off or read-only.')
+    if 'read-only' in (settings.google_reads, settings.ha_reads):
         settings.validate()
     settings.data_directory.mkdir(parents=True, exist_ok=True)
     database = database or Database(settings.data_directory / "family-pwa.sqlite3")
     security = security or load_security_gateway(settings)
-    if settings.google_reads == 'read-only':
+    if 'read-only' in (settings.google_reads, settings.ha_reads):
         from home_mcp_server.security.factories import CanonicalPwaSecurityGateway
         if type(security) is not CanonicalPwaSecurityGateway:
             raise ValueError('Source reads require the canonical security gateway.')
@@ -336,6 +338,23 @@ def create_app(
         return await SourceReads(settings, security, mcp).read(
             security_request(request), source_id=str(source_id), chosen_date=chosen_date.isoformat(),
             kind=kind, ceiling=ceiling)
+
+    @app.get('/api/source-reads/home-assistant/view', response_model=DeviceSourceView, dependencies=[Depends(source_cookie)])
+    async def device_view(request: Request, source_id: UUID | None = None) -> Response:
+        source_query(request, {'source_id'})
+        if source_id is not None and (not source_id.int or request.query_params['source_id'] != str(source_id)):
+            raise HTTPException(422, 'Invalid source read parameters.')
+        return await SourceReads(settings, security, mcp).read_device(
+            security_request(request), source_id=str(source_id) if source_id is not None else None)
+
+    @app.get('/api/source-reads/home-assistant/{source_id}/devices/{binding_id}', response_model=DeviceRead, dependencies=[Depends(source_cookie)])
+    async def device_state(request: Request, source_id: UUID, binding_id: UUID) -> Response:
+        source_query(request, set())
+        if (not source_id.int or not binding_id.int or request.path_params['source_id'] != str(source_id)
+                or request.path_params['binding_id'] != str(binding_id)):
+            raise HTTPException(422, 'Invalid source read parameters.')
+        return await SourceReads(settings, security, mcp).read_device(
+            security_request(request), source_id=str(source_id), binding_id=str(binding_id))
 
     @app.get('/api/tasks/catalog')
     async def task_catalog(actor: Actor = Depends(current_actor)) -> dict[str, Any]:
