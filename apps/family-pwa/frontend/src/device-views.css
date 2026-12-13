@@ -1,0 +1,14 @@
+.device-workspace { padding: 18px; min-width: 0; overflow-wrap: anywhere; color: #17211d; }
+.device-heading { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
+.device-heading h2 { margin: 0; }
+.device-workspace button, .device-workspace select { min-height: 44px; padding: 10px 14px; border: 1px solid #bdc9bf; border-radius: 9px; background: #fffefa; color: #173f31; font: inherit; font-size: 16px; }
+.device-workspace button:disabled { opacity: .6; }
+.device-workspace :focus-visible { outline: 3px solid #557eab; outline-offset: 3px; }
+.device-field { display: grid; gap: 6px; margin-bottom: 12px; }
+.device-field select { min-width: 0; width: 100%; }
+.device-context { color: #52665a; font-size: .85rem; line-height: 1.6; }
+.device-card { margin-top: 14px; padding: 14px; border: 1px solid #d8ddd4; border-radius: 12px; background: #fffefa; }
+.device-card h3 { margin: 0 0 10px; font-size: 1rem; }
+.device-reported { white-space: pre-wrap; }
+.device-workspace [role="alert"] { padding: 12px; color: #7c201f; background: #fde9e7; border-radius: 10px; }
+@media (max-width: 380px) { .device-workspace { padding: 14px; } }
