@@ -8,7 +8,7 @@ from typing import Any, Protocol
 
 from openai import AsyncOpenAI
 
-from .database import Database, PendingAction, canonical_json
+from .database import Database, PendingAction, canonical_json, utc_now
 from .mcp import McpError
 from .security import Actor, SecuredTool, SecurityGateway
 
@@ -78,6 +78,7 @@ class ChatResult:
     conversation_id: str
     message: str
     pending_action: dict[str, Any] | None = None
+    action_status: dict[str, Any] | None = None
 
 
 class ActionConflict(RuntimeError):
@@ -166,7 +167,7 @@ class ChatService:
             self._finish_local_outcome(action.id, local if local in {'executed', 'failed', 'ambiguous'} else 'failed', {'canonical_state': state})
             message = 'The confirmed change succeeded.' if state == 'succeeded' else 'The change did not complete. Check the task action status before making another change.'
             self._database.add_message(action.conversation_id, 'assistant', message)
-            return ChatResult(action.conversation_id, message)
+            return ChatResult(action.conversation_id, message, action_status=result)
         if datetime.fromisoformat(action.expires_at) <= datetime.now(timezone.utc):
             await self._security.cancel_proposal(actor, action.id, "expired")
             self._database.resolve_pending(action.id, "expired")
@@ -288,12 +289,46 @@ class ChatService:
 
     async def reject(self, actor: Actor, action_id: str) -> ChatResult:
         action = self._database.pending_action(action_id, actor.subject_id)
-        self._validate_pending(actor, action)
         if action.continuation.get('prepared') is True:
             from .tasks import TaskActions
-            await TaskActions(self._database, self._mcp, self._security).cancel(actor, action.id)
-        else:
-            await self._security.cancel_proposal(actor, action.id, "rejected")
+            # Recovery is allowed only through TaskActions' cancellation
+            # tombstone. Submitted/executed mutation rows never reopen here.
+            if action.status not in {'pending', 'failed', 'ambiguous', 'rejected'}:
+                raise ActionConflict('Check this action status before taking another action.')
+            self._validate_action_integrity(actor, action)
+            result = await TaskActions(self._database, self._mcp, self._security).cancel(actor, action.id)
+            state = result['state']
+            terminal = {'rejected': 'rejected', 'expired': 'expired', 'succeeded': 'executed', 'failed_before_effect': 'failed', 'ambiguous_after_dispatch': 'ambiguous'}
+            if state not in terminal:
+                # Status-only: do not resend cached private preview/arguments
+                # or enable confirmation after a cancellation request.
+                return ChatResult(action.conversation_id,
+                    'Cancellation is not confirmed. Check action status before taking another action.',
+                    {'id': action.id, 'tool_name': action.tool_name, 'expires_at': result['expires_at'],
+                     'binding_sha256': action.continuation['preview']['binding_sha256'],
+                     'state': state, 'local_state': result['local_state'],
+                     'retry_allowed': False, 'cancellation_requested': True},
+                    action_status=result)
+            local = terminal[state]
+            with self._database.connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                current = db.execute('SELECT status FROM pending_actions WHERE id=? AND principal_id=?', (action.id, actor.subject_id)).fetchone()
+                if current is None or (current['status'] in {'executed', 'rejected', 'expired'} and current['status'] != local):
+                    raise ToolOutcomeAmbiguous('Canonical and local action history disagree. Check status; do not repeat the change.')
+                db.execute('UPDATE pending_actions SET status=?,resolved_at=?,result_json=? WHERE id=? AND principal_id=?', (local, utc_now(), canonical_json({'canonical_state': state}), action.id, actor.subject_id))
+            message = {
+                'rejected': 'The proposed change was canceled.',
+                'expired': 'The proposed change expired.',
+                'succeeded': 'The change already succeeded; it was not canceled.',
+                'failed_before_effect': 'The change failed before taking effect.',
+                'ambiguous_after_dispatch': 'The change outcome is uncertain. Check status; do not repeat it.',
+            }[state]
+            if current['status'] != local:
+                self._database.add_message(action.conversation_id, 'assistant', message)
+            # Canonical cancellation/status already audits the actual outcome.
+            return ChatResult(action.conversation_id, message, action_status=result)
+        self._validate_pending(actor, action)
+        await self._security.cancel_proposal(actor, action.id, "rejected")
         self._database.resolve_pending(action.id, "rejected")
         await self._security.audit(actor, "rejection", action.id, {"tool": action.tool_name})
         message = "Okay — I did not make that change."
@@ -469,6 +504,10 @@ class ChatService:
     def _validate_pending(actor: Actor, action: PendingAction) -> None:
         if action.status != "pending":
             raise ActionConflict(f"This action cannot be confirmed from state: {action.status}.")
+        ChatService._validate_action_integrity(actor, action)
+
+    @staticmethod
+    def _validate_action_integrity(actor: Actor, action: PendingAction) -> None:
         if action.principal_id != actor.subject_id or action.tool_name.startswith("ynab_"):
             raise PermissionError("This action is no longer authorized.")
         digest = __import__("hashlib").sha256(canonical_json(action.arguments).encode("utf-8")).hexdigest()

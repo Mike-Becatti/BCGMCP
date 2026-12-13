@@ -35,6 +35,7 @@ class ActionResponse(BaseModel):
     conversation_id: str
     message: str
     pending_action: dict[str, Any] | None = None
+    action_status: dict[str, Any] | None = None
 
 
 class LoginRequest(BaseModel):

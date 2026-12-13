@@ -1013,3 +1013,71 @@ def test_production_task_http_routes_require_session_context_csrf_and_binding(ca
         assert client.post(cancel_path, headers=signed('POST', cancel_path), json={}).status_code == 403
         assert client.post(cancel_path, headers=signed('POST', cancel_path, csrf=True), json={}).json()['state'] == 'rejected'
     assert model.calls == 0
+
+
+@pytest.mark.parametrize('committed', [False, True])
+def test_prepared_chat_http_cancellation_recovers_without_model_or_provider_write(canonical_environment, monkeypatch, committed):
+    settings = replace(canonical_environment, environment='production')
+    gateway = load_security_gateway(settings)
+    token = asyncio.run(_login(gateway, settings, ALLOWED_LOGIN))
+    peer = StdioMcpClient(settings.mcp_command)
+
+    class ProposalOnlyModel:
+        calls = 0
+        async def respond(self, **kwargs):
+            self.calls += 1
+            assert self.calls == 1, 'Cancellation/status must not call the model'
+            return {'output': [{'type': 'function_call', 'call_id': 'public-cancel-test',
+                'name': 'todoist_update_daily_routine',
+                'arguments': json.dumps({'task_id': 'task123456', 'content': 'Public cancellation fixture title'})}]}
+
+    model = ProposalOnlyModel()
+    app = create_app(settings, security=gateway, mcp=peer, model=model)
+    def signed(method, path, csrf=False):
+        headers = _request(method=method, path=path, host='testserver').headers
+        if csrf: headers['X-Home-PWA-CSRF'] = '1'
+        return headers
+
+    original_cancel = gateway.cancel_prepared
+    attempts = []
+    async def lose_response(actor, proposal_id):
+        attempts.append(proposal_id)
+        if committed: await original_cancel(actor, proposal_id)
+        raise OSError('Synthetic cancellation response lost')
+
+    with TestClient(app, base_url='https://testserver') as client:
+        client.cookies.set('home_mcp_session', token)
+        path = '/api/chat'
+        proposal = client.post(path, headers=signed('POST', path, csrf=True), json={'message': 'Prepare the public fixture edit'})
+        assert proposal.status_code == 200
+        pending = proposal.json()['pending_action']
+        assert pending['canonical_preview']['schema_version'] == 1
+        monkeypatch.setattr(gateway, 'cancel_prepared', lose_response)
+        cancel_path = '/api/actions/' + pending['id'] + '/reject'
+        assert client.post(cancel_path, headers=signed('POST', cancel_path), json={}).status_code == 403
+        cancellation = client.post(cancel_path, headers=signed('POST', cancel_path, csrf=True), json={})
+        assert cancellation.status_code == 200
+        body = cancellation.json()
+        assert body['action_status']['state'] == ('rejected' if committed else 'proposed')
+        assert body['action_status']['retry_allowed'] is False
+        assert body['action_status']['cancellation_requested'] is True
+        if committed:
+            assert body['pending_action'] is None
+        else:
+            assert body['pending_action']['local_state'] == 'cancellation_pending'
+            assert body['pending_action']['cancellation_requested'] is True
+            assert body['pending_action']['binding_sha256'] == pending['binding_sha256']
+            assert 'canonical_preview' not in body['pending_action']
+            confirm_path = '/api/actions/' + pending['id'] + '/confirm'
+            blocked = client.post(confirm_path, headers=signed('POST', confirm_path, csrf=True), json={'binding_sha256': pending['binding_sha256']})
+            assert blocked.status_code == 409
+        status_path = '/api/task-proposals/' + pending['id'] + '/status'
+        current = client.get(status_path, headers=signed('GET', status_path)).json()
+        assert current['state'] == body['action_status']['state']
+        monkeypatch.setattr(gateway, 'cancel_prepared', original_cancel)
+        resolved = client.post(cancel_path, headers=signed('POST', cancel_path, csrf=True), json={})
+        assert resolved.status_code == 200
+        assert resolved.json()['action_status']['state'] == 'rejected'
+        assert resolved.json()['pending_action'] is None
+    assert len(attempts) == 1 and model.calls == 1
+    assert not any(method == 'POST' for method, _ in _SyntheticTodoistHandler.requests)

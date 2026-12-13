@@ -6,7 +6,7 @@ import { createServer } from 'vite';
 
 // Vite's pinned JSX transform loads the real component without a browser,
 // listener, new dependency or any action/form submission.
-const server = await createServer({ server: { middlewareMode: true }, appType: 'custom' });
+const server = await createServer({ server: { middlewareMode: true, hmr: false, ws: false }, appType: 'custom' });
 after(async () => { await server.close(); });
 const { Review } = await server.ssrLoadModule('/src/Tasks.tsx');
 
@@ -33,6 +33,6 @@ test('untrusted provider-derived titles and nested values render only as escaped
   assert.ok(markup.includes('&lt;script&gt;'));
   assert.ok(markup.includes('&lt;img'));
   assert.ok(markup.includes('&lt;b&gt;'));
-  assert.ok(markup.includes('No') && markup.includes('None'));
+  assert.ok(markup.includes('No') && markup.includes('Remove due date'));
   assert.ok(!markup.includes('<script>') && !markup.includes('<img ') && !markup.includes('<b>'));
 });

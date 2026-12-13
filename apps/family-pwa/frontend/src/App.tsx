@@ -1,5 +1,6 @@
-import { FormEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import Tasks, { HumanReview, Review } from './Tasks';
+import { ActionStatus, api, ApiError, receiptText, reviewExpired, SubmissionGate } from './requests';
 
 type Identity = {
   login: string;
@@ -21,27 +22,22 @@ type PendingAction = {
   expires_at: string;
   canonical_preview?: HumanReview;
   binding_sha256?: string;
+  cancellation_requested?: boolean;
+  state?: string;
+  local_state?: string;
 };
 
 type ChatResponse = {
   conversation_id: string;
   message: string;
   pending_action: PendingAction | null;
+  action_status?: ActionStatus | null;
 };
 
 type LoginChallenge = {
   challenge_id: string;
   expires_at: string;
 };
-
-class ApiError extends Error {
-  status: number;
-
-  constructor(message: string, status: number) {
-    super(message);
-    this.status = status;
-  }
-}
 
 const devUser = import.meta.env.VITE_DEV_USER as string | undefined;
 
@@ -55,18 +51,31 @@ function requestHeaders(mutating = false): HeadersInit {
   return headers;
 }
 
-async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, { credentials: "same-origin", ...init });
-  if (!response.ok) {
-    const payload = await response.json().catch(() => ({ detail: "Request failed." }));
-    throw new ApiError(payload.detail || `Request failed (${response.status}).`, response.status);
-  }
-  return response.json() as Promise<T>;
+export function ChatConfirmation({ pending, busy, submitted, cancellationRequested: requested, status, now, onConfirm, onCancel, onStatus }: {
+  pending: PendingAction; busy: boolean; submitted: boolean; cancellationRequested: boolean; status: ActionStatus | null; now: number;
+  onConfirm: () => void; onCancel: () => void; onStatus: () => void;
+}) {
+  const expired = reviewExpired(pending.expires_at, now);
+  const cancellationRequested = requested || Boolean(pending.cancellation_requested || status?.cancellation_requested || status?.local_state === 'cancellation_pending');
+  const reviewAvailable = Boolean(pending.canonical_preview && pending.binding_sha256);
+  const cancellationState = status?.state || pending.state;
+  const retryCancellation = cancellationRequested && ['proposed', 'confirmed'].includes(cancellationState || '');
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => { heading.current?.focus(); }, [pending.id]);
+  return <section className="confirmation" aria-label="Confirmation required">
+    <h2 tabIndex={-1} ref={heading}>{cancellationRequested ? 'Cancellation status' : 'Review this change'}</h2>
+    {pending.canonical_preview ? <Review review={pending.canonical_preview} /> : <p>{cancellationRequested ? 'Cancellation was requested. This proposal can no longer be confirmed here.' : 'The human-readable review is unavailable. Cancel this proposal before preparing another change.'}</p>}
+    <p>{submitted || cancellationRequested ? 'The outcome must be checked; the review expiry does not establish what happened.' : expired ? 'This review has expired. Cancel it before preparing a new change.' : `This exact action will run once. Expires ${new Date(pending.expires_at).toLocaleString()}.`}</p>
+    <div className="confirmation-actions"><button className="secondary" disabled={busy || submitted || (cancellationRequested && !retryCancellation)} onClick={onCancel}>{cancellationRequested ? 'Retry cancellation' : 'Cancel change'}</button><button className="primary" disabled={busy || submitted || cancellationRequested || expired || !reviewAvailable} onClick={onConfirm}>{busy && submitted ? 'Confirming…' : 'Confirm change'}</button></div>
+    {(submitted || cancellationRequested) && <><p>{submitted ? 'Confirmation was submitted. Check its status before making another change.' : 'Cancellation was requested. Check its canonical status before making another change.'}</p><button disabled={busy} onClick={onStatus}>Check action status</button></>}
+    {status && <p role="status">{receiptText(status)}</p>}
+  </section>;
 }
 
 export default function App() {
   const [identity, setIdentity] = useState<Identity | null>(null);
   const [authChecking, setAuthChecking] = useState(true);
+  const [authCheckFailed, setAuthCheckFailed] = useState(false);
   const [email, setEmail] = useState("");
   const [code, setCode] = useState("");
   const [challenge, setChallenge] = useState<LoginChallenge | null>(null);
@@ -77,26 +86,54 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [screen, setScreen] = useState<'chat' | 'todoist' | 'trello'>('chat');
+  const [visited, setVisited] = useState<('todoist' | 'trello')[]>([]);
+  const [taskBusy, setTaskBusy] = useState({ todoist: false, trello: false });
+  const [taskUnfinished, setTaskUnfinished] = useState({ todoist: false, trello: false });
+  const reportTodoistBusy = useCallback((value: boolean) => setTaskBusy(current => current.todoist === value ? current : { ...current, todoist: value }), []);
+  const reportTrelloBusy = useCallback((value: boolean) => setTaskBusy(current => current.trello === value ? current : { ...current, trello: value }), []);
+  const reportTodoistUnfinished = useCallback((value: boolean) => setTaskUnfinished(current => current.todoist === value ? current : { ...current, todoist: value }), []);
+  const reportTrelloUnfinished = useCallback((value: boolean) => setTaskUnfinished(current => current.trello === value ? current : { ...current, trello: value }), []);
+  const [submitted, setSubmitted] = useState(false);
+  const [cancellationRequested, setCancellationRequested] = useState(false);
+  const [actionStatus, setActionStatus] = useState<ActionStatus | null>(null);
+  const [now, setNow] = useState(Date.now());
+  const sent = useRef(new SubmissionGate());
   const bottom = useRef<HTMLDivElement>(null);
+  const chatHeading = useRef<HTMLHeadingElement>(null);
+  const anyBusy = busy || taskBusy.todoist || taskBusy.trello;
 
+  async function checkSession() {
+    setAuthChecking(true); setAuthCheckFailed(false); setError(null);
+    try { setIdentity(await api<Identity>('/api/me', { headers: requestHeaders() })); }
+    catch (caught) { if (!(caught instanceof ApiError && caught.status === 401)) { setError((caught as Error).message); setAuthCheckFailed(true); } }
+    finally { setAuthChecking(false); }
+  }
+  useEffect(() => { void checkSession(); }, []);
+  function clearPrivateState() {
+    setIdentity(null); setMessages([]); setDraft(''); setConversationId(null); setPending(null);
+    setSubmitted(false); setCancellationRequested(false); setActionStatus(null); sent.current = new SubmissionGate();
+    setVisited([]); setTaskBusy({ todoist: false, trello: false }); setTaskUnfinished({ todoist: false, trello: false }); setScreen('chat'); setChallenge(null); setCode('');
+  }
   useEffect(() => {
-    api<Identity>("/api/me", { headers: requestHeaders() })
-      .then(setIdentity)
-      .catch((caught: ApiError) => {
-        if (caught.status !== 401) setError(caught.message);
-      })
-      .finally(() => setAuthChecking(false));
+    const ended = () => { clearPrivateState(); setError('Your session ended. Sign in again. A previous action’s result cannot be verified in a new session; do not assume it failed or repeat it.'); };
+    window.addEventListener('home-session-expired', ended);
+    return () => window.removeEventListener('home-session-expired', ended);
   }, []);
+  useEffect(() => {
+    if (!pending && !challenge) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [pending, challenge]);
 
   useEffect(() => {
-    bottom.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, pending]);
+    if (screen === 'chat') bottom.current?.scrollIntoView({ behavior: 'auto' });
+  }, [messages, pending, screen]);
 
   async function send(event: FormEvent) {
     event.preventDefault();
     const content = draft.trim();
     if (!content || busy || pending) return;
-    setDraft("");
     setError(null);
     setBusy(true);
     setMessages((current) => [...current, { id: crypto.randomUUID(), role: "user", content }]);
@@ -107,38 +144,60 @@ export default function App() {
         body: JSON.stringify({ conversation_id: conversationId, message: content })
       });
       setConversationId(result.conversation_id);
+      setDraft(current => current.trim() === content ? '' : current);
       setMessages((current) => [
         ...current,
         { id: crypto.randomUUID(), role: "assistant", content: result.message }
       ]);
       setPending(result.pending_action);
+      setSubmitted(result.pending_action ? sent.current.has(result.pending_action.id) : false); setCancellationRequested(Boolean(result.pending_action?.cancellation_requested)); setActionStatus(result.action_status || null);
     } catch (caught) {
-      setError((caught as Error).message);
+      setError(`${(caught as Error).message} No automatic retry was made.${!(caught instanceof ApiError) || caught.status >= 500 || caught.outcome === 'ambiguous' ? ' Your message may have been received. Check the conversation before sending it again.' : ''}`);
     } finally {
       setBusy(false);
     }
   }
 
   async function resolve(action: "confirm" | "reject") {
-    if (!pending || busy) return;
+    if (!pending || busy || submitted) return;
+    if (action === 'confirm' && (cancellationRequested || pending.cancellation_requested || reviewExpired(pending.expires_at, Date.now()) || !pending.canonical_preview || !pending.binding_sha256 || !sent.current.claim(pending.id))) return;
+    if (action === 'confirm') setSubmitted(true); else setCancellationRequested(true);
     setBusy(true);
     setError(null);
     try {
-      const result = await api<ChatResponse>(`/api/actions/${pending.id}/${action}`, {
+      const result = await api<ChatResponse>(`/api/actions/${encodeURIComponent(pending.id)}/${action}`, {
         method: "POST",
         headers: requestHeaders(true),
         body: JSON.stringify(action === 'confirm' && pending.binding_sha256 ? { binding_sha256: pending.binding_sha256 } : {})
       });
-      setPending(null);
+      setPending(result.pending_action);
+      setActionStatus(result.action_status || null);
+      setSubmitted(result.pending_action ? sent.current.has(result.pending_action.id) : false);
+      setCancellationRequested(Boolean(result.pending_action?.cancellation_requested) || (action === 'reject' && Boolean(result.pending_action)));
       setMessages((current) => [
         ...current,
         { id: crypto.randomUUID(), role: "assistant", content: result.message }
       ]);
     } catch (caught) {
-      setError((caught as Error).message);
+      setError(`${(caught as Error).message} Check action status before making another change.`);
     } finally {
       setBusy(false);
     }
+  }
+
+  async function checkActionStatus() {
+    if (!pending || busy) return;
+    setBusy(true); setError(null);
+    try {
+      const result = await api<ActionStatus>(`/api/task-proposals/${encodeURIComponent(pending.id)}/status`, { headers: requestHeaders() });
+      setActionStatus(result);
+      if (result.cancellation_requested || result.local_state === 'cancellation_pending') setCancellationRequested(true);
+      if (['succeeded', 'failed_before_effect', 'ambiguous_after_dispatch', 'rejected', 'expired'].includes(result.state)) {
+        setPending(null);
+        setMessages(current => [...current, { id: crypto.randomUUID(), role: 'assistant', content: receiptText(result) }]);
+      }
+    } catch (caught) { setError(`${(caught as Error).message} The previous action has not been verified here. Do not repeat it.`); }
+    finally { setBusy(false); }
   }
 
   async function requestCode(event: FormEvent) {
@@ -183,7 +242,8 @@ export default function App() {
   }
 
   async function logout() {
-    if (busy) return;
+    if (anyBusy) return;
+    if ((pending || draft.trim() || taskUnfinished.todoist || taskUnfinished.trello || actionStatus?.state === 'ambiguous_after_dispatch') && !window.confirm('Signing out discards drafts and ends access to this session’s pending action status. Check any submitted action before signing out. Sign out now?')) return;
     setBusy(true);
     setError(null);
     try {
@@ -192,11 +252,9 @@ export default function App() {
         headers: requestHeaders(true),
         body: "{}"
       });
-      setIdentity(null);
-      setMessages([]);
-      setConversationId(null);
-      setPending(null);
+      clearPrivateState();
     } catch (caught) {
+      if (caught instanceof ApiError && caught.status === 401) clearPrivateState();
       setError((caught as Error).message);
     } finally {
       setBusy(false);
@@ -204,8 +262,10 @@ export default function App() {
   }
 
   if (authChecking) {
-    return <main className="auth-shell"><div className="auth-card"><p>Checking your secure session…</p></div></main>;
+    return <main className="auth-shell"><div className="auth-card"><p role="status">Checking your secure session…</p></div></main>;
   }
+
+  if (authCheckFailed) return <main className="auth-shell"><section className="auth-card"><h1>Home is unavailable</h1><p>Your session could not be checked.</p><div className="error" role="alert">{error}</div><button className="primary" onClick={() => void checkSession()}>Check session again</button></section></main>;
 
   if (!identity) {
     return (
@@ -218,16 +278,16 @@ export default function App() {
           {!challenge ? (
             <form onSubmit={requestCode}>
               <label htmlFor="email">Email address</label>
-              <input id="email" type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} required />
-              <button className="primary" disabled={busy || !email.trim()}>Send one-time code</button>
+              <input id="email" type="email" autoComplete="email" value={email} disabled={busy} onChange={(event) => setEmail(event.target.value)} required />
+              <button className="primary" disabled={busy || !email.trim()}>{busy ? 'Requesting code…' : 'Send one-time code'}</button>
             </form>
           ) : (
             <form onSubmit={verifyCode}>
               <label htmlFor="code">One-time code</label>
-              <input id="code" inputMode="numeric" autoComplete="one-time-code" value={code} onChange={(event) => setCode(event.target.value)} required />
-              <small>Enter the code sent to your email. It expires at {new Date(challenge.expires_at).toLocaleTimeString()}.</small>
-              <button className="primary" disabled={busy || !code.trim()}>Verify and sign in</button>
-              <button className="link-button" type="button" disabled={busy} onClick={() => { setChallenge(null); setCode(""); }}>Use another email</button>
+              <input id="code" type="text" inputMode="numeric" autoComplete="one-time-code" maxLength={32} autoFocus disabled={busy} aria-describedby="code-help" value={code} onChange={(event) => setCode(event.target.value)} required />
+              <small id="code-help">{reviewExpired(challenge.expires_at, now) ? 'This code has expired. Request a new code to continue.' : `If your email is approved and delivery succeeds, you’ll receive a code. It expires at ${new Date(challenge.expires_at).toLocaleTimeString()}. Check your spam folder if needed.`}</small>
+              <button className="primary" disabled={busy || !code.trim() || reviewExpired(challenge.expires_at, now)}>{busy ? 'Verifying…' : 'Verify and sign in'}</button>
+              <button className="link-button" type="button" disabled={busy} onClick={() => { setChallenge(null); setCode(""); }}>{reviewExpired(challenge.expires_at, now) ? 'Request a new code' : 'Use another email'}</button>
             </form>
           )}
           {error && <div className="error" role="alert">{error}</div>}
@@ -259,17 +319,19 @@ export default function App() {
           <p className="eyebrow">BCG FAMILY</p>
           <h1>Home</h1>
         </div>
-        <button className="identity" title={`${identity.login} · Sign out`} onClick={logout} disabled={busy}>
+        <div className="account"><span className="identity">
           <span className="status-dot" />
           {identity.display_name}
-        </button>
+        </span><button className="sign-out" onClick={logout} disabled={anyBusy}>Sign out</button></div>
       </header>
 
-      <nav className="home-tabs" aria-label="Home sections">{([['chat', 'Chat'], ['todoist', 'My routines'], ['trello', 'Home board']] as const).map(([id, label]) => <button key={id} aria-current={screen === id ? 'page' : undefined} disabled={busy || Boolean(pending)} onClick={() => setScreen(id)}>{label}</button>)}</nav>
+      <nav className="home-tabs" aria-label="Home sections">{([['chat', 'Chat'], ['todoist', 'My routines'], ['trello', 'Home board']] as const).map(([id, label]) => <button key={id} aria-current={screen === id ? 'page' : undefined} disabled={anyBusy} onClick={() => { setScreen(id); if (id !== 'chat') setVisited(current => current.includes(id) ? current : [...current, id]); }}>{label}</button>)}</nav>
 
-      {screen !== 'chat' ? <Tasks key={screen} connector={screen} api={api} headers={requestHeaders} /> : <>
+      {visited.map(connector => <div className="section-panel" key={connector} hidden={screen !== connector}><Tasks connector={connector} api={api} headers={requestHeaders} onBusyChange={connector === 'todoist' ? reportTodoistBusy : reportTrelloBusy} onUnfinishedChange={connector === 'todoist' ? reportTodoistUnfinished : reportTrelloUnfinished} /></div>)}
+      <div className="section-panel chat-panel" hidden={screen !== 'chat'}>
 
-      <section className="conversation" aria-live="polite">
+      <section className="conversation" aria-label="Chat" aria-live="polite">
+        <h2 className="sr-only" tabIndex={-1} ref={chatHeading}>Chat with Home</h2>
         {messages.length === 0 && !error && (
           <div className="welcome">
             <div className="welcome-icon">⌂</div>
@@ -291,21 +353,11 @@ export default function App() {
         ))}
 
         {pending && (
-          <section className="confirmation" aria-label="Confirmation required">
-            <div className="confirmation-heading">
-              <span>Confirmation required</span>
-              <small>{pending.tool_name}</small>
-            </div>
-            {pending.canonical_preview ? <Review review={pending.canonical_preview} /> : <pre>{JSON.stringify(pending.arguments, null, 2)}</pre>}
-            <p>This exact action will run once. It expires at {new Date(pending.expires_at).toLocaleTimeString()}.</p>
-            <div className="confirmation-actions">
-              <button className="secondary" disabled={busy} onClick={() => resolve("reject")}>Cancel</button>
-              <button className="primary" disabled={busy} onClick={() => resolve("confirm")}>Confirm change</button>
-            </div>
-          </section>
+          <ChatConfirmation pending={pending} busy={busy} submitted={submitted} cancellationRequested={cancellationRequested} status={actionStatus} now={now} onConfirm={() => void resolve('confirm')} onCancel={() => void resolve('reject')} onStatus={() => void checkActionStatus()} />
         )}
+        {actionStatus && !pending && <section className="task-receipt" role="status"><h2>Action status</h2><p>{receiptText(actionStatus)}</p></section>}
 
-        {busy && <div className="thinking"><span /><span /><span /></div>}
+        {busy && <p role="status">{pending ? 'Checking your action…' : 'Waiting for Home…'}</p>}
         {error && <div className="error" role="alert">{error}</div>}
         <div ref={bottom} />
       </section>
@@ -317,7 +369,7 @@ export default function App() {
           value={draft}
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.shiftKey) {
+            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
               event.preventDefault();
               event.currentTarget.form?.requestSubmit();
             }
@@ -329,7 +381,7 @@ export default function App() {
         />
         <button className="send" disabled={busy || Boolean(pending) || !draft.trim()} aria-label="Send message">↑</button>
       </form>
-      </>}
+      </div>
       <footer>Private · Available only on your family tailnet</footer>
     </main>
   );

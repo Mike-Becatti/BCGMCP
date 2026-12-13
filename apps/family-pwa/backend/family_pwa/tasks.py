@@ -7,6 +7,8 @@ import json
 import re
 from typing import Any
 
+from starlette.exceptions import HTTPException
+
 from .chat import ActionConflict, ToolOutcomeAmbiguous
 from .database import Database, canonical_json, utc_now
 from .security import Actor, SecurityGateway
@@ -97,13 +99,21 @@ class TaskActions:
             db.execute('UPDATE task_action_ui SET local_state=?,updated_at=? WHERE proposal_id=? AND principal_id=?', (state, utc_now(), proposal_id, actor.subject_id))
 
     async def status(self, actor: Actor, proposal_id: str) -> dict[str, Any]:
-        local = self._owned(actor, proposal_id)
+        self._owned(actor, proposal_id)
         status = _json(await self.security.status_prepared(actor, proposal_id))
-        if status.get('proposal_id') != proposal_id or status.get('retry_allowed') is not False:
+        states = {'proposed', 'confirmed', 'claimed', 'executing', 'succeeded', 'failed_before_effect', 'ambiguous_after_dispatch', 'rejected', 'expired'}
+        if status.get('proposal_id') != proposal_id or status.get('retry_allowed') is not False or status.get('state') not in states:
             raise ValueError('Canonical task status is invalid.')
         if status.get('state') in {'succeeded', 'failed_before_effect', 'ambiguous_after_dispatch', 'rejected', 'expired'}:
             self._finish(actor, proposal_id, 'cancelled' if status['state'] == 'rejected' else status['state'])
-        return {**status, 'local_state': self._owned(actor, proposal_id)['local_state'] if status.get('state') != local['local_state'] else local['local_state']}
+        # Re-read after the await: a concurrent cancel may have placed its
+        # durable tombstone. That tombstone blocks dispatch, but is not proof
+        # that canonical cancellation committed.
+        local = self._owned(actor, proposal_id)['local_state']
+        cancellation_requested = local == 'cancelled'
+        if cancellation_requested and status['state'] in {'proposed', 'confirmed', 'claimed', 'executing'}:
+            local = 'cancellation_pending'  # Derived wire state, no DB migration.
+        return {**status, 'local_state': local, 'cancellation_requested': cancellation_requested}
 
     async def confirm(self, actor: Actor, proposal_id: str, binding_sha256: str) -> dict[str, Any]:
         try:
@@ -149,7 +159,7 @@ class TaskActions:
             self._finish(actor, proposal_id, local_state)
             # No arbitrary MCP/provider body or opaque confirmation evidence is
             # ever returned to a browser. Canonical status is the receipt.
-            return {**status, 'retry_allowed': False, 'local_state': local_state}
+            return {**status, 'retry_allowed': False, 'local_state': local_state, 'cancellation_requested': False}
         except Exception as exc:
             try:
                 self._finish(actor, proposal_id, 'ambiguous_after_dispatch')
@@ -161,8 +171,29 @@ class TaskActions:
         self._owned(actor, proposal_id)
         with self.database.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            changed = db.execute("UPDATE task_action_ui SET local_state='cancelled',updated_at=? WHERE proposal_id=? AND principal_id=? AND local_state='pending'", (utc_now(), proposal_id, actor.subject_id)).rowcount
+            # Repeated cancellation can recover its own tombstone, but can
+            # never reopen a submitted/ambiguous/terminal action for dispatch.
+            changed = db.execute("UPDATE task_action_ui SET local_state='cancelled',updated_at=? WHERE proposal_id=? AND principal_id=? AND local_state IN ('pending','cancelled')", (utc_now(), proposal_id, actor.subject_id)).rowcount
             if changed != 1:
                 raise ActionConflict('A submitted change cannot be cancelled from this screen.')
-        await self.security.cancel_prepared(actor, proposal_id)
-        return await self.status(actor, proposal_id)
+        current = await self._cancellation_status(actor, proposal_id)
+        if current['state'] not in {'proposed', 'confirmed'}:
+            return current
+        try:
+            # Exactly one canonical cancellation attempt per explicit request.
+            # Cancellation never calls a connector or the MCP execution path.
+            await self.security.cancel_prepared(actor, proposal_id)
+        except Exception as exc:
+            current = await self._cancellation_status(actor, proposal_id)
+            if current['state'] in {'proposed', 'confirmed'} and isinstance(exc, (PermissionError, ValueError, KeyError, HTTPException)):
+                raise  # Preserve canonical denial/validation, never weaken it.
+            return current
+        return await self._cancellation_status(actor, proposal_id)
+
+    async def _cancellation_status(self, actor: Actor, proposal_id: str) -> dict[str, Any]:
+        try:
+            return await self.status(actor, proposal_id)
+        except (PermissionError, ValueError, KeyError, HTTPException):
+            raise
+        except Exception as exc:
+            raise ActionConflict('Cancellation is not confirmed. Check action status; do not confirm or repeat the change.') from exc
