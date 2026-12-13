@@ -18,6 +18,7 @@ from .models import (
 from .policy import DescriptorRegistry, OwnershipScope, PolicyRule, PolicySnapshot, RuleEffect
 from .person_labels import PersonLabelDirectory
 from .connector_directory import ConnectorDirectoryRegistry, parse_connector_directories
+from .resource_resolution import reject_single_target_resolution
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,41 +164,50 @@ def _parse_descriptor(household_id: UUID, value: Any) -> ToolSecurityDescriptor:
         raise ValueError("Canonical descriptors must be objects.")
     try:
         resource_type = _required_text(value, "resource_type")
-        resource_id = _required_text(value, "resource_id")
-        sensitivity = _required_text(value, "sensitivity", default="household")
-        collection = value.get("collection_id")
-        if collection is not None and (not isinstance(collection, str) or not collection.strip()):
-            raise ValueError("collection_id must be non-empty text.")
-        action = Action(_required_text(value, "action"))
-        target_scope = value.get("target_scope", "static")
-        if target_scope not in {"static", "self_collection"}:
-            raise ValueError("Unknown target scope.")
-        if target_scope == "self_collection" and (
-            action is not Action.VIEW or collection is None
-            or resource_id != f"collection:{collection}"
-        ):
-            raise ValueError("Self collection targets require VIEW and an exact collection.")
-        resource = ResourceRef(
-            household_id, resource_type, resource_id, sensitivity=sensitivity,
-            collection_id=collection,
-            sharing_scope=SharingScope(value.get("sharing_scope", "private")),
-        )
+        if value.get("target_scope") == "server_resources":
+            action = Action(_required_text(value, "action"))
+            if (action is not Action.VIEW or value.get("requires_prepared_mutation", False) is not False
+                    or any(key in value for key in ("resource_id", "collection_id", "sharing_scope", "sensitivity"))):
+                raise ValueError("Server resources require VIEW without configured target fields.")
+            resolver = reject_single_target_resolution
+        else:
+            resource_id = _required_text(value, "resource_id")
+            sensitivity = _required_text(value, "sensitivity", default="household")
+            collection = value.get("collection_id")
+            if collection is not None and (not isinstance(collection, str) or not collection.strip()):
+                raise ValueError("collection_id must be non-empty text.")
+            action = Action(_required_text(value, "action"))
+            target_scope = value.get("target_scope", "static")
+            if target_scope not in {"static", "self_collection"}:
+                raise ValueError("Unknown target scope.")
+            if target_scope == "self_collection" and (
+                action is not Action.VIEW or collection is None
+                or resource_id != f"collection:{collection}"
+            ):
+                raise ValueError("Self collection targets require VIEW and an exact collection.")
+            resource = ResourceRef(
+                household_id, resource_type, resource_id, sensitivity=sensitivity,
+                collection_id=collection,
+                sharing_scope=SharingScope(value.get("sharing_scope", "private")),
+            )
 
-        def resolve_static(
-            context: RequestContext,
-            arguments: Mapping[str, Any],
-            *,
-            target: ResourceRef = resource,
-        ) -> ResourceRef:
-            del arguments
-            if target_scope == "self_collection":
-                return ResourceRef(
-                    target.household_id, target.resource_type, target.resource_id,
-                    owner_principal_id=context.principal_id,
-                    sensitivity=target.sensitivity, collection_id=target.collection_id,
-                    sharing_scope=target.sharing_scope,
-                )
-            return target
+            def resolve_static(
+                context: RequestContext,
+                arguments: Mapping[str, Any],
+                *,
+                target: ResourceRef = resource,
+            ) -> ResourceRef:
+                del arguments
+                if target_scope == "self_collection":
+                    return ResourceRef(
+                        target.household_id, target.resource_type, target.resource_id,
+                        owner_principal_id=context.principal_id,
+                        sensitivity=target.sensitivity, collection_id=target.collection_id,
+                        sharing_scope=target.sharing_scope,
+                    )
+                return target
+
+            resolver = resolve_static
 
         freshness = value.get("required_auth_freshness_seconds")
         return ToolSecurityDescriptor(
@@ -208,7 +218,7 @@ def _parse_descriptor(household_id: UUID, value: Any) -> ToolSecurityDescriptor:
             operation=_required_text(value, "operation"),
             resource_type=resource_type,
             connector_audience=_required_text(value, "connector_audience"),
-            target_resolver=resolve_static,
+            target_resolver=resolver,
             risk_class=_required_text(value, "risk_class", default="standard"),
             required_auth_freshness=(timedelta(seconds=int(freshness)) if freshness is not None else None),
             requires_prepared_mutation=value.get("requires_prepared_mutation", False),

@@ -17,6 +17,7 @@ from .email_codes import EmailDeliveryLease, EmailDeliveryState
 from .factory_config import MemberConfig, SecurityFactoryConfig
 from .migration_lock import migration_file_lock
 from .models import (
+    Action,
     AuthorizationDecision,
     MembershipRole,
     PrincipalType,
@@ -27,6 +28,7 @@ from .models import (
     require_aware,
 )
 from .proposals import MutationState, ProposalError, arguments_digest
+from .resource_resolution import reject_single_target_resolution
 
 
 def _iso(value: datetime) -> str:
@@ -381,9 +383,15 @@ class SqliteSecurityStore:
                         )
                 connection.execute("UPDATE tool_descriptors SET active=0")
                 for descriptor in self.config.descriptors.list():
-                    resource = descriptor.target_resolver(
-                        self._seed_context(self.config.members[0]), {}
-                    )
+                    if descriptor.target_resolver is reject_single_target_resolution:
+                        if descriptor.action is not Action.VIEW or descriptor.requires_prepared_mutation is not False:
+                            raise ValueError("Server resource descriptors require VIEW without prepared mutations.")
+                        static_resource_id = None
+                    else:
+                        resource = descriptor.target_resolver(
+                            self._seed_context(self.config.members[0]), {}
+                        )
+                        static_resource_id = resource.resource_id
                     connection.execute(
                         """
                         INSERT INTO tool_descriptors(
@@ -400,7 +408,7 @@ class SqliteSecurityStore:
                         (
                             descriptor.descriptor_id, descriptor.descriptor_version,
                             descriptor.tool_name, descriptor.action.value, descriptor.operation,
-                            descriptor.risk_class, descriptor.resource_type, resource.resource_id,
+                            descriptor.risk_class, descriptor.resource_type, static_resource_id,
                             descriptor.connector_audience, 1, now,
                         ),
                     )

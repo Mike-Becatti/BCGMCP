@@ -38,6 +38,7 @@ from .models import (
 from .policy import DescriptorRegistry, PolicyEngine
 from .proposals import MutationState, ProposalError
 from .sqlite_store import SqliteSecurityStore
+from .resource_resolution import reject_single_target_resolution
 from .mutation_plans import (
     CanonicalPreparedMutation, CreatedResourceReceipt, PreflightAuthorization,
     PreparedAuthorization, PreparedProposalLease, ProposalPreview,
@@ -918,6 +919,12 @@ def _validate_registry(
         )
         if any(getattr(expected, field) != getattr(actual, field) for field in fields):
             raise ValueError(f"Runtime descriptor mismatch for {name}.")
+        configured_server_resources = expected.target_resolver is reject_single_target_resolution
+        runtime_server_resources = actual.target_resolver is reject_single_target_resolution
+        if (configured_server_resources != runtime_server_resources
+                or runtime_server_resources and (
+                    actual.action is not Action.VIEW or actual.requires_prepared_mutation is not False)):
+            raise ValueError(f"Runtime descriptor resolution mismatch for {name}.")
         if name.startswith("ynab_") or actual.connector_audience.casefold() == "ynab":
             raise ValueError("Family runtime descriptors cannot contain YNAB.")
 
