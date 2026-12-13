@@ -1,0 +1,39 @@
+{
+  "format_version": 1,
+  "source_revision": "REPLACE_WITH_REVIEWED_40_CHARACTER_COMMIT",
+  "image_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "schemas": {"canonical_security": 8, "family_pwa": 3, "email_delivery": 1},
+  "roles": {
+    "app": {"mount_domains": ["pwa", "canonical", "delivery", "activation", "policy", "context_key", "delivery_key", "ingress_keyring", "openai_key", "todoist_key", "trello_key", "trello_token"], "networks": ["app-private", "app-egress"], "read_only_root": true, "host_ports": [], "uid": 10001, "network_mode": "compose"},
+    "ingress-proxy": {"mount_domains": ["policy", "ingress_keyring"], "networks": ["app-private", "tailnet-ingress"], "read_only_root": true, "host_ports": [], "uid": 10001, "network_mode": "compose"},
+    "email-worker": {"mount_domains": ["delivery", "activation", "delivery_key", "recipients", "agentmail_key"], "networks": ["email-worker-private"], "read_only_root": true, "host_ports": [], "uid": 10001, "network_mode": "compose"},
+    "delivery-reconciler": {"mount_domains": ["canonical", "delivery", "activation", "policy", "context_key", "delivery_key"], "networks": [], "read_only_root": true, "host_ports": [], "uid": 10001, "network_mode": "none"},
+    "email-egress-proxy": {"mount_domains": [], "networks": ["email-worker-private", "email-proxy-egress"], "read_only_root": true, "host_ports": [], "uid": 10001, "network_mode": "compose"},
+    "tailscale": {"mount_domains": ["tailscale_state", "tailscale_auth_key", "serve_config"], "networks": ["tailnet-ingress", "tailscale-control"], "read_only_root": true, "host_ports": [], "uid": 0, "network_mode": "compose"}
+  },
+  "files": {
+    "policy": "/srv/family-pwa/config/security-policy.json",
+    "context_key": "/srv/family-pwa/config/security_context_key.bin",
+    "delivery_key": "/srv/family-pwa/config/home-mcp-delivery-key",
+    "ingress_keyring": "/srv/family-pwa/config/home-mcp-ingress-keyring.json",
+    "backup_hmac_key": "/srv/family-pwa/config/backup_hmac_key.bin",
+    "openai_key": "/srv/family-pwa/config/openai_api_key.txt",
+    "todoist_key": "/srv/family-pwa/config/todoist_api_token.txt",
+    "trello_key": "/srv/family-pwa/config/trello_api_key.txt",
+    "trello_token": "/srv/family-pwa/config/trello_api_token.txt",
+    "agentmail_key": "/srv/family-pwa/config/home-mcp-agentmail-api-key",
+    "recipients": "/srv/family-pwa/config/home-mcp-delivery-recipients.json",
+    "tailscale_auth_key": "/srv/family-pwa/config/tailscale-auth-key",
+    "activation_marker": "/srv/family-pwa/volumes/activation/current.json"
+  },
+  "directories": {
+    "pwa": "/srv/family-pwa/volumes/data",
+    "canonical": "/srv/family-pwa/volumes/security",
+    "delivery": "/srv/family-pwa/volumes/delivery",
+    "activation": "/srv/family-pwa/volumes/activation",
+    "backups": "/srv/family-pwa/backups"
+  },
+  "integrations": {"openai": true, "todoist": true, "trello": true, "email": true, "tailscale": true, "calendar": false, "home_assistant": false, "ynab": false},
+  "ingress": {"https_port": 443, "upstream": "http://ingress-proxy:8081", "funnel": false, "tailnet_only": true},
+  "backup": {"format_version": 2, "retention": 14, "encrypted_offhost_configured": false}
+}

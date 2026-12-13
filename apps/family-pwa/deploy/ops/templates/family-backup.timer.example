@@ -1,0 +1,11 @@
+# EXAMPLE ONLY. No schedule has been installed. The paired service fails closed.
+[Unit]
+Description=Proposed Family PWA backup window (NOT ACTIVATED)
+
+[Timer]
+OnCalendar=*-*-* 04:00:00 UTC
+RandomizedDelaySec=30m
+Persistent=false
+Unit=family-backup.service
+
+# No [Install] section: review/replace deliberately before scheduling anything.

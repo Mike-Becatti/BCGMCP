@@ -1,0 +1,15 @@
+# EXAMPLE ONLY. Do not install or enable; see ../README.md.
+# Deliberately fails until a reviewed quiesce/capture/encrypt/verify wrapper exists.
+[Unit]
+Description=Family PWA coordinated backup (NOT ACTIVATED)
+
+[Service]
+Type=oneshot
+UMask=0077
+PrivateNetwork=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ExecStart=/usr/bin/false
+# Replace only after site review. Never replace with an unquiesced bare backup.
+# Docker socket access is host administration; do not mount it in an app/worker.
