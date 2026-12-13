@@ -30,6 +30,7 @@ from .models import (
     Action,
     AuthorizedToolCall,
     RequestContext,
+    ResourceRef,
     StartupProfile,
     ToolAuthorizationResult,
     ToolSecurityDescriptor,
@@ -170,6 +171,11 @@ class SqliteProposalCoordinator:
 
     def authorize_preflight(self, context: RequestContext, tool_name: str, intent_arguments: Mapping[str, Any], *, now: datetime) -> PreflightAuthorization:
         return self._prepared().authorize_preflight(context, tool_name, intent_arguments, now=now)
+
+    def authorize_resource(self, context: RequestContext, tool_name: str, resource: ResourceRef,
+                           *, now: datetime) -> AuthorizedToolCall:
+        """Authorize a trusted actual resource; never a dispatch or secret permit."""
+        return self._prepared().authorize_resource(context, tool_name, resource, now=now)
 
     def validate_preflight(self, context: RequestContext, token: str, tool_name: str, intent_arguments: Mapping[str, Any], *, now: datetime) -> PreflightAuthorization:
         return self._prepared().validate_preflight(context, token, tool_name, intent_arguments, now=now)

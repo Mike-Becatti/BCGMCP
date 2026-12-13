@@ -12,7 +12,10 @@ from typing import Any, Iterator, Mapping
 from uuid import UUID, uuid4
 
 from .kernel import PolicySecurityKernel
-from .models import Action, AuthorizedToolCall, RequestContext, ResourceRef, SharingScope, StartupProfile
+from .models import (
+    Action, AuthorizedToolCall, RequestContext, ResourceRef, ResourceTargetKind,
+    SharingScope, StartupProfile, require_aware,
+)
 from .mutation_plans import (
     CanonicalPreparedMutation, CreatedResourceReceipt, PreflightAuthorization,
     CreatedResourceSummary,
@@ -37,6 +40,83 @@ class PreparedMutationService:
             or not context.membership_active or context.session_version != context.membership_session_version
             or now >= context.session_expires_at or context.policy_version != self.kernel.policy.snapshot.version):
             raise PermissionError("context.durable_binding_invalid")
+
+    def authorize_resource(self, context: RequestContext, tool_name: str, resource: ResourceRef,
+                           *, now: datetime) -> AuthorizedToolCall:
+        """Durably authorize one actual resource, with no provider I/O.
+
+        The caller must establish upstream facts. This result cannot replace a
+        confirmed proposal, execution claim, or the immediately-before-effect gate.
+        """
+        require_aware(now, "now")
+        call = None
+        descriptor = None
+        trusted_context = None
+        reason = "context.durable_binding_invalid"
+        with self.store._lock, self.store._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                try:
+                    self._validate_context(context, now)
+                    if context.household_id != self.store.config.household_id:
+                        raise PermissionError("context.durable_binding_invalid")
+                    household = connection.execute(
+                        "SELECT status,policy_version FROM households WHERE id=?",
+                        (str(self.store.config.household_id),),
+                    ).fetchone()
+                    if (household is None or household["status"] != "active"
+                            or household["policy_version"] != self.kernel.policy.snapshot.version):
+                        raise PermissionError("context.durable_binding_invalid")
+                except PermissionError:
+                    pass
+                else:
+                    trusted_context = context
+                    descriptor = self.kernel.registry.get(tool_name) if isinstance(tool_name, str) else None
+                    if descriptor is None:
+                        reason = "tool.descriptor_missing"
+                    elif descriptor.action is Action.CONTROL and not descriptor.requires_prepared_mutation:
+                        reason = "tool.prepared_required"
+                    elif (not isinstance(resource, ResourceRef)
+                          or resource.target_kind is not ResourceTargetKind.EXISTING
+                          or resource.resource_id.startswith(("new:", "collection:"))
+                          or descriptor.operation.endswith(".snapshot")):
+                        reason = "resource.actual_required"
+                    else:
+                        decision = self.kernel.batch_authorize(context, descriptor.tool_name, (resource,), now)[0]
+                        reason = decision.reason_code
+                        if decision.allowed:
+                            call = AuthorizedToolCall(context, descriptor, resource, {}, decision)
+                # Both dispositions are committed here, not by an exception path
+                # that could roll back the denial or silently ignore audit failure.
+                connection.execute(
+                    "DELETE FROM audit_events WHERE id IN "
+                    "(SELECT id FROM audit_events WHERE purge_after<=? LIMIT 100)", (_iso(now),),
+                )
+                connection.execute(
+                    "INSERT INTO audit_events(id,household_id,principal_id,session_id,startup_profile,trace_id,"
+                    "event_type,tool_name,action,exact_operation,risk_class,resource_type,resource_id,"
+                    "decision_code,policy_version,redacted_metadata_json,created_at,purge_after) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (str(uuid4()), str(self.store.config.household_id),
+                     str(context.principal_id) if trusted_context else None,
+                     str(context.session_id) if trusted_context else None,
+                     StartupProfile.FAMILY.value, context.trace_id if trusted_context else str(uuid4()),
+                     "resource.authorized" if call else "resource.denied",
+                     descriptor.tool_name if descriptor else None,
+                     descriptor.action.value if descriptor else None,
+                     descriptor.operation if descriptor else None,
+                     descriptor.risk_class if descriptor else None,
+                     resource.resource_type if call else None,
+                     resource.resource_id if call else None,
+                     reason, self.kernel.policy.snapshot.version, "{}", _iso(now), _iso(now + timedelta(days=30))),
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        if call is None:
+            raise PermissionError("authorization.resource_denied")
+        return call
 
     @contextmanager
     def _transaction(self, context: RequestContext, now: datetime, *, outcome_lease: PreparedProposalLease | None = None,
