@@ -22,6 +22,9 @@ from .security import Action, AuthorizedToolCall, RequestContext, ResourceRef, S
 from .security.person_labels import PersonLabelDirectory
 from .tool_errors import RpcError, ToolError
 from .task_rpc import TASK_RPC_SCHEMAS, validate_rpc_identifiers
+from .source_read_rpc_schema import (SOURCE_READ_METHODS, SourceReadRpcSchemaError,
+    make_source_rpc_encoder, parse_source_read_arguments, encode_source_rpc_error,
+    encode_source_rpc_standard_error)
 
 if TYPE_CHECKING:
     from .integrations.ynab.client import YnabReadClient
@@ -142,6 +145,15 @@ def call_tool(client: YnabReadClient, name: str, arguments: Any) -> dict[str, An
     }
 
 
+@dataclass(frozen=True)
+class _EncodedSourceReply:
+    frame: bytes
+
+
+class _SourceOutputPreparationError(OSError):
+    """A failed sink cannot safely publish even a protocol error."""
+
+
 def serve(
     input_stream: TextIO,
     output_stream: TextIO,
@@ -151,12 +163,30 @@ def serve(
         if not line.strip():
             continue
         request_id: Any = None
+        source_write = source_flush = None
         try:
             message = json.loads(line)
             if not isinstance(message, dict):
                 raise ValueError("JSON-RPC message must be an object.")
             request_id = message.get("id")
+            if (isinstance(message.get('method'), str) and message['method'].startswith('home/sources/google/')
+                    and 'id' in message):
+                try:
+                    make_source_rpc_encoder(request_id)
+                except SourceReadRpcSchemaError:
+                    request_id = None
+                    raise RpcError(-32600, 'Invalid JSON-RPC request.') from None
+                sink = getattr(output_stream, 'buffer', None)
+                source_write, source_flush = getattr(sink, 'write', None), getattr(sink, 'flush', None)
+                if not callable(source_write) or not callable(source_flush):
+                    raise RpcError(-32603, 'Binary source output is unavailable.')
+                try:
+                    output_stream.flush()
+                except Exception:
+                    raise _SourceOutputPreparationError('Source output preparation failed.') from None
             response = _dispatch(message, client)
+        except _SourceOutputPreparationError:
+            raise
         except json.JSONDecodeError:
             response = _jsonrpc_error(None, -32700, "Parse error")
         except RpcError as exc:
@@ -169,6 +199,12 @@ def serve(
             response = _jsonrpc_error(request_id, -32603, "Internal error")
 
         if response is not None:
+            if type(response) is _EncodedSourceReply:
+                written = source_write(response.frame)
+                if written != len(response.frame):
+                    raise OSError('Incomplete source response write.')
+                source_flush()
+                continue
             output_stream.write(json.dumps(response, separators=(",", ":")) + "\n")
             output_stream.flush()
 
@@ -176,7 +212,7 @@ def serve(
 def _dispatch(
     message: dict[str, Any],
     client: HomeClients | OfficialYnab | ServerRuntime,
-) -> dict[str, Any] | None:
+) -> dict[str, Any] | _EncodedSourceReply | None:
     if message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
         raise ValueError("Invalid JSON-RPC request.")
 
@@ -186,6 +222,14 @@ def _dispatch(
 
     if "id" not in message:
         return None
+    if method.startswith('home/sources/google/'):
+        try:
+            encoder = make_source_rpc_encoder(request_id)
+        except SourceReadRpcSchemaError:
+            return _jsonrpc_error(None, -32600, 'Invalid JSON-RPC request.')
+        if not isinstance(client, ServerRuntime) or method not in client.rpc_bindings:
+            return _EncodedSourceReply(encode_source_rpc_standard_error(request_id, -32601))
+        return _secure_source_rpc(client, method, params, request_id, encoder)
     if method == "initialize":
         requested = params.get("protocolVersion") if isinstance(params, dict) else None
         return _jsonrpc_result(
@@ -266,6 +310,41 @@ def _dispatch(
     return _jsonrpc_error(request_id, -32601, f"Method not found: {method}")
 
 
+def _secure_source_rpc(runtime, method, params, request_id, encoder):
+    # Dedicated ingress: caller claims never become an internal RequestContext.
+    if type(params) is not dict:
+        return _EncodedSourceReply(encode_source_rpc_standard_error(request_id, -32602))
+    try:
+        metadata = params.get('_meta')
+        if type(metadata) is not dict or set(metadata) != {REQUEST_CONTEXT_META_KEY}:
+            raise ValueError
+        context = _verified_context(runtime, params, datetime.now(timezone.utc))
+    except (RpcError, ValueError):
+        return _EncodedSourceReply(encode_source_rpc_error(request_id, 'invalid_request'))
+    try:
+        parsed = parse_source_read_arguments(method, {k: v for k, v in params.items() if k != '_meta'})
+    except SourceReadRpcSchemaError:
+        return _EncodedSourceReply(encode_source_rpc_standard_error(request_id, -32602))
+    try:
+        frame = runtime.rpc_bindings[method].handler(context, parsed, encoder)
+        if type(frame) is not bytes:
+            raise TypeError
+        return _EncodedSourceReply(frame)
+    except TimeoutError:
+        kind = 'timeout'
+    except Exception as error:
+        from .source_read_registry import SourceRegistryError
+        from .security.mounted_secrets import MountedSecretError
+        from .source_read_bindings import ReadSpecError
+        from .source_read_broker import SourceReadError
+        from .security.source_access import SourceAccessError
+        from .integrations.calendar.models import CalendarError
+        kind = ('unavailable' if isinstance(error, (SourceRegistryError, MountedSecretError,
+                    ReadSpecError, SourceReadError, SourceAccessError, CalendarError))
+                else 'forbidden' if isinstance(error, PermissionError) else 'unavailable')
+    return _EncodedSourceReply(encode_source_rpc_error(request_id, kind))
+
+
 def _secure_task_rpc(runtime: ServerRuntime, method: str, params: Any) -> dict[str, Any]:
     if not isinstance(params, dict):
         raise RpcError(-32602, "Invalid task request parameters.")
@@ -327,6 +406,8 @@ def _secure_tool_call(runtime: ServerRuntime, params: Any) -> dict[str, Any]:
     now = datetime.now(timezone.utc)
     context = _verified_context(runtime, params, now)
     name = params["name"]
+    if name in runtime.rpc_bindings or name in {b.descriptor.tool_name for b in runtime.rpc_bindings.values()}:
+        return _tool_error("Access denied.")
     raw_arguments = params.get("arguments", {})
     if not isinstance(raw_arguments, dict):
         raise RpcError(-32602, "Tool arguments must be a JSON object.")

@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 import importlib
 import inspect
+import os
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Protocol
@@ -149,17 +150,29 @@ class ServerRuntime:
     registry: DescriptorRegistry
     security: FamilySecurityDependencies
     task_broker: TaskBrokerLike | None = None
+    rpc_bindings: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.profile is not StartupProfile.FAMILY:
             raise ValueError("The secured shared runtime is family-only.")
         copied = dict(self.bindings)
+        rpc = dict(self.rpc_bindings)
+        if rpc:
+            from .source_read_runtime import RpcReadBinding
+            from .source_read_rpc_schema import SOURCE_READ_METHODS
+            if any(type(b) is not RpcReadBinding or name != b.method for name, b in rpc.items()):
+                raise ValueError("Invalid source RPC bindings.")
+            if set(rpc) != set(SOURCE_READ_METHODS):
+                raise ValueError("Every source RPC requires a real binding.")
+        rpc_names = {b.descriptor.tool_name for b in rpc.values()}
+        if len(rpc_names) != len(rpc) or set(copied) & (set(rpc) | rpc_names):
+            raise ValueError("RPC and tool bindings must not overlap.")
         if any(name != binding.tool["name"] for name, binding in copied.items()):
             raise ValueError("Runtime binding names are inconsistent.")
         if any(name.lower().startswith("ynab_") for name in copied):
             raise ValueError("The family runtime cannot register YNAB tools.")
         descriptors = self.registry.list()
-        if {descriptor.tool_name for descriptor in descriptors} != set(copied):
+        if {descriptor.tool_name for descriptor in descriptors} != set(copied) | rpc_names:
             raise ValueError("Every family tool requires exactly one registered descriptor.")
         for descriptor in descriptors:
             audience = str(getattr(descriptor, "connector_audience", "")).lower()
@@ -175,6 +188,10 @@ class ServerRuntime:
         if self.security.kernel.registry is not self.registry:
             raise ValueError("The security kernel must use the server-owned descriptor registry.")
         object.__setattr__(self, "bindings", MappingProxyType(copied))
+        for name, binding in {**copied, **rpc}.items():
+            if self.registry.require(binding.descriptor.tool_name) is not binding.descriptor:
+                raise ValueError("Binding descriptor identity mismatch.")
+        object.__setattr__(self, "rpc_bindings", MappingProxyType(rpc))
 
     def catalog(self) -> list[dict[str, Any]]:
         return [copy.deepcopy(dict(self.bindings[name].tool)) for name in sorted(self.bindings)
@@ -184,9 +201,27 @@ class ServerRuntime:
 def load_family_runtime(factory_path: str | None, database_value: str | None) -> ServerRuntime:
     """Load production family dependencies without any development fallback."""
     factory = _load_factory(factory_path)
+    mode = os.environ.get('HOME_MCP_GOOGLE_READS', 'off')
+    if mode not in {'off', 'read-only'}:
+        raise ValueError('HOME_MCP_GOOGLE_READS must be off or read-only.')
+    source = None
+    if mode == 'read-only':
+        from .security.factories import create_mcp_security_runtime
+        if factory is not create_mcp_security_runtime:
+            raise ValueError('Google reads require the canonical security factory.')
+        from .source_read_runtime import SourceReadRuntime
+        spec_file = os.environ.get('HOME_MCP_SOURCE_READ_SPEC_FILE')
+        secret_root = os.environ.get('HOME_MCP_MOUNTED_SECRET_ROOT')
+        if not spec_file or not secret_root:
+            raise ValueError('Google reads require fixed protected source and credential paths.')
+        try:
+            source = SourceReadRuntime(spec_file, secret_root)
+        except (PermissionError, ValueError, TypeError):
+            raise ValueError('Google read protected paths are invalid.') from None
     database_path = _security_database(database_value)
     bindings = _family_bindings()
-    registry = DescriptorRegistry(binding.descriptor for binding in bindings.values())
+    rpc_bindings = source.bindings if source is not None else {}
+    registry = DescriptorRegistry(binding.descriptor for binding in (*bindings.values(), *rpc_bindings.values()))
     dependencies = factory(
         expected_profile=StartupProfile.FAMILY,
         registry=registry,
@@ -194,7 +229,9 @@ def load_family_runtime(factory_path: str | None, database_value: str | None) ->
     )
     if not isinstance(dependencies, FamilySecurityDependencies):
         raise ValueError("HOME_MCP_SECURITY_FACTORY returned an invalid dependency bundle.")
-    runtime = ServerRuntime(StartupProfile.FAMILY, bindings, registry, dependencies)
+    if source is not None:
+        source.connect(dependencies)
+    runtime = ServerRuntime(StartupProfile.FAMILY, bindings, registry, dependencies, rpc_bindings=rpc_bindings)
     return replace(runtime, task_broker=_create_task_broker(runtime))
 
 
