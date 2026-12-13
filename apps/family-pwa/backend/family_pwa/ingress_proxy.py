@@ -48,7 +48,7 @@ def _upstream_timeout(path: str) -> float:
     # Direct task handlers have at most one bounded MCP RPC. Prepared chat
     # confirmation also has no model continuation. Legacy confirmation may
     # include a model wait; this is not a promise to cover that entire turn.
-    if path in {'/api/tasks', '/api/task-proposals'} or path.startswith(('/api/tasks/', '/api/task-proposals/')) or re.fullmatch(r'/api/actions/[^/]+/confirm', path):
+    if path in {'/api/tasks', '/api/task-proposals'} or path.startswith(('/api/tasks/', '/api/task-proposals/', '/api/source-reads/')) or re.fullmatch(r'/api/actions/[^/]+/confirm', path):
         return 40.0
     return 20.0
 

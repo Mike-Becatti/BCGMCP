@@ -118,6 +118,18 @@ def family_child_environment(source: dict[str, str] | None = None) -> dict[str, 
         if name in _FAMILY_CHILD_ENVIRONMENT
     }
     environment["HOME_MCP_PROFILE"] = "family"
+    source_mode = parent.get("HOME_MCP_GOOGLE_READS", "off")
+    if source_mode not in {"off", "read-only"}:
+        raise ValueError("HOME_MCP_GOOGLE_READS must be off or read-only.")
+    if source_mode == "read-only":
+        source_inputs = {name: parent.get(name) for name in (
+            "HOME_MCP_SOURCE_READ_SPEC_FILE", "HOME_MCP_MOUNTED_SECRET_ROOT",
+        )}
+        if any(not isinstance(value, str) or not value or not Path(value).is_absolute()
+               for value in source_inputs.values()):
+            raise ValueError("Source reads require fixed absolute configuration paths.")
+        environment.update(source_inputs)
+        environment["HOME_MCP_GOOGLE_READS"] = "read-only"
     for setting, destination, label in (
         ('HOME_MCP_TODOIST_TOKEN_FILE', 'HOME_MCP_TODOIST_TOKEN', 'Todoist token'),
         ('HOME_MCP_TRELLO_API_KEY_FILE', 'HOME_MCP_TRELLO_API_KEY', 'Trello key'),

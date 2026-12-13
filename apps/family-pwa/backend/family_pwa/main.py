@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from datetime import date
 import os
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Literal
+from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from fastapi.security import APIKeyCookie
 from pydantic import BaseModel, ConfigDict, Field
 
 from .chat import (
@@ -24,6 +27,7 @@ from .mcp import McpError, StdioMcpClient
 from .publication import apply_active_publication
 from .security import Actor, SecurityGateway, load_security_gateway, require_csrf_header
 from .tasks import TaskActions
+from .source_reads import SourceReads, SourceView, CalendarRead
 
 
 class ChatRequest(BaseModel):
@@ -72,9 +76,17 @@ def create_app(
     model: Any = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
+    if settings.google_reads not in {'off', 'read-only'}:
+        raise ValueError('HOME_MCP_GOOGLE_READS must be off or read-only.')
+    if settings.google_reads == 'read-only':
+        settings.validate()
     settings.data_directory.mkdir(parents=True, exist_ok=True)
     database = database or Database(settings.data_directory / "family-pwa.sqlite3")
     security = security or load_security_gateway(settings)
+    if settings.google_reads == 'read-only':
+        from home_mcp_server.security.factories import CanonicalPwaSecurityGateway
+        if type(security) is not CanonicalPwaSecurityGateway:
+            raise ValueError('Source reads require the canonical security gateway.')
     if settings.mode == "login-only":
         mcp = None
         model = None
@@ -298,6 +310,32 @@ def create_app(
     async def reject(action_id: str, actor: Actor = Depends(current_actor)) -> ActionResponse:
         result = await chat_service().reject(actor, action_id)
         return ActionResponse(**result.__dict__)
+
+    source_cookie = APIKeyCookie(name='home_mcp_session', auto_error=False)
+
+    def source_query(request: Request, allowed: set[str]) -> None:
+        names = [key for key, _ in request.query_params.multi_items()]
+        if set(names) - allowed or len(names) != len(set(names)):
+            raise HTTPException(422, 'Invalid source read parameters.')
+
+    @app.get('/api/source-reads/google/view', response_model=SourceView, dependencies=[Depends(source_cookie)])
+    async def source_view(request: Request, source_id: UUID | None = None) -> Response:
+        source_query(request, {'source_id'})
+        if source_id is not None and not source_id.int:
+            raise HTTPException(422, 'Invalid source read parameters.')
+        return await SourceReads(settings, security, mcp).read(
+            security_request(request), source_id=str(source_id) if source_id is not None else None)
+
+    @app.get('/api/source-reads/google/{source_id}/calendar', response_model=CalendarRead, dependencies=[Depends(source_cookie)])
+    async def source_calendar(request: Request, source_id: UUID, chosen_date: date,
+                              kind: Literal['day', 'week'],
+                              ceiling: Literal['freebusy', 'summary', 'details']) -> Response:
+        source_query(request, {'chosen_date', 'kind', 'ceiling'})
+        if not source_id.int or request.query_params['chosen_date'] != chosen_date.isoformat():
+            raise HTTPException(422, 'Invalid source read parameters.')
+        return await SourceReads(settings, security, mcp).read(
+            security_request(request), source_id=str(source_id), chosen_date=chosen_date.isoformat(),
+            kind=kind, ceiling=ceiling)
 
     @app.get('/api/tasks/catalog')
     async def task_catalog(actor: Actor = Depends(current_actor)) -> dict[str, Any]:
