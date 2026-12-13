@@ -4,8 +4,8 @@ import { createServer } from 'vite';
 
 const server = await createServer({ server: { middlewareMode: true, hmr: false, ws: false }, appType: 'custom' });
 after(async () => { await server.close(); });
-const { decodeCalendarRead, decodeCalendarSource, CalendarReader, SourceReadCodecError } = await server.ssrLoadModule('/src/sourceReads.ts');
-const source = { id: '11111111-1111-1111-1111-111111111111', label: 'Synthetic calendar', calendar_timezone: 'America/New_York', allowed_operations: ['calendar.read_details'] };
+const { decodeCalendarRead, decodeCalendarSource, decodeCalendarSourceView, CalendarReader, SourceReadCodecError } = await server.ssrLoadModule('/src/sourceReads.ts');
+const source = { id: '11111111-1111-1111-1111-111111111111', label: 'Synthetic calendar', calendar_timezone: 'America/New_York' };
 const itemId = '33333333-3333-3333-3333-333333333333';
 const fixture = () => ({ schema_version: 1, source_id: source.id, read_context: '22222222-2222-2222-2222-222222222222', as_of: '2026-12-13T06:30:00Z', calendar_timezone: source.calendar_timezone,
   window: { start: '2026-12-13T05:00:00Z', end: '2026-12-14T05:00:00Z' }, page: { state: 'complete' }, items: [
@@ -13,6 +13,30 @@ const fixture = () => ({ schema_version: 1, source_id: source.id, read_context: 
   ] });
 const clone = value => JSON.parse(JSON.stringify(value));
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
+
+const sourceView = () => ({ schema_version: 1, read_context: '22222222-2222-2222-2222-222222222222', as_of: '2026-12-13T06:30:00Z', sources: [{ ...source, week_start: 1, today: '2026-12-13', supported_window_kinds: ['day', 'week'], supported_ceilings: ['freebusy', 'summary', 'details'] }] });
+test('closed SourceView mirrors Root metadata only, accepts variants and freezes every collection', () => {
+  const raw = sourceView(), value = decodeCalendarSourceView(raw);
+  assert.deepEqual(value, raw); assert.ok(Object.isFrozen(value) && Object.isFrozen(value.sources) && Object.isFrozen(value.sources[0]) && Object.isFrozen(value.sources[0].supported_ceilings));
+  raw.sources[0].label = 'Changed'; assert.equal(value.sources[0].label, source.label);
+  const variant = sourceView(); variant.sources[0].week_start = 7; variant.sources[0].supported_window_kinds = ['week']; variant.sources[0].supported_ceilings = ['freebusy'];
+  assert.deepEqual(decodeCalendarSourceView(variant), variant);
+  assert.equal(decodeCalendarSourceView({ ...sourceView(), sources: [] }).sources.length, 0);
+  assert.equal('allowed_operations' in value.sources[0], false, 'source metadata is not an item grant');
+});
+test('SourceView rejects private extras, invalid variants, duplicates and limits without executing accessors', () => {
+  for (const extra of ['allowed_operations', 'owner', 'provider_id', 'credential', 'hidden_count']) {
+    const raw = sourceView(); raw.sources[0][extra] = 'PRIVATE'; assert.throws(() => decodeCalendarSourceView(raw));
+    assert.throws(() => decodeCalendarSourceView({ ...sourceView(), [extra]: 'PRIVATE' }));
+  }
+  for (const patch of [{ week_start: true }, { week_start: 0 }, { week_start: 8 }, { today: '2026-02-30' }, { supported_window_kinds: [] }, { supported_window_kinds: ['day', 'day'] }, { supported_window_kinds: ['month'] }, { supported_ceilings: [] }, { supported_ceilings: ['details', 'details'] }, { supported_ceilings: ['admin'] }, { label: ' '.repeat(129) }]) {
+    const raw = sourceView(); Object.assign(raw.sources[0], patch); assert.throws(() => decodeCalendarSourceView(raw));
+  }
+  const duplicate = sourceView(); duplicate.sources.push(duplicate.sources[0]); assert.throws(() => decodeCalendarSourceView(duplicate));
+  const tooMany = sourceView(); tooMany.sources = Array(65).fill(tooMany.sources[0]); assert.throws(() => decodeCalendarSourceView(tooMany));
+  const raw = sourceView(); let calls = 0; Object.defineProperty(raw.sources[0], 'id', { enumerable: true, get() { calls++; return source.id; } });
+  assert.throws(() => decodeCalendarSourceView(raw)); assert.equal(calls, 0);
+});
 
 test('strict Root Calendar DTO accepts exact variants and preserves immutable source/DATE/UTC data', () => {
   const raw = fixture();

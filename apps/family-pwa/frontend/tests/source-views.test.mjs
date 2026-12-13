@@ -10,7 +10,7 @@ after(async () => { await server.close(); });
 const productionReads = await server.ssrLoadModule('/src/sourceReads.ts');
 const { CalendarReader, decodeCalendarRead, decodeCalendarSource, calendarSelectionKey } = productionReads;
 const { default: Calendar, CalendarAgenda, CalendarPanel } = await server.ssrLoadModule('/src/Calendar.tsx');
-const source = decodeCalendarSource({ id: '11111111-1111-1111-1111-111111111111', label: 'Synthetic calendar', calendar_timezone: 'America/New_York', allowed_operations: ['calendar.read_details'] });
+const source = decodeCalendarSource({ id: '11111111-1111-1111-1111-111111111111', label: 'Synthetic calendar', calendar_timezone: 'America/New_York' });
 const fixture = () => ({ schema_version: 1, source_id: source.id, read_context: '22222222-2222-2222-2222-222222222222', as_of: '2026-12-13T06:30:00Z', calendar_timezone: source.calendar_timezone,
   window: { start: '2026-12-13T05:00:00Z', end: '2026-12-14T05:00:00Z' }, page: { state: 'complete' }, items: [
     { id: '33333333-3333-3333-3333-333333333333', projection: 'freebusy', busy: true, span: { kind: 'timed', start: '2026-12-13T14:00:00Z', end: '2026-12-13T15:00:00Z', event_timezone: 'America/New_York' } },

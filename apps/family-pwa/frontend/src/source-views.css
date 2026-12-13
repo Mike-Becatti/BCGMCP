@@ -15,3 +15,9 @@
 .source-calendar summary { display: list-item; align-content: center; cursor: pointer; color: #173f31; }
 .source-calendar [role="alert"] { padding: 12px; color: #7c201f; background: #fde9e7; border-radius: 10px; }
 @media (max-width: 380px) { .source-calendar { padding: 14px; } }
+.source-workspace-field { display: grid; gap: 6px; min-width: 0; font-size: .9rem; }
+.source-workspace select, .source-workspace input { min-height: 44px; min-width: 0; max-width: 100%; padding: 9px; font: inherit; font-size: 16px; color: #17211d; background: #fffefa; border: 1px solid #bdc9bf; border-radius: 9px; }
+.source-workspace-controls { display: flex; align-items: end; gap: 12px; flex-wrap: wrap; }
+.source-workspace-kinds { display: flex; gap: 6px; }
+.source-workspace button[aria-pressed="true"] { color: #fff; background: #173f31; }
+@media (max-width: 480px) { .source-workspace-controls > .source-workspace-field { flex: 1 1 100%; } .source-workspace .source-calendar-heading { flex-wrap: wrap; } }

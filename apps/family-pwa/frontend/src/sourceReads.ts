@@ -1,7 +1,6 @@
 // DATA-only consumer of source_read_schemas.py. No routes, credentials or grants.
 export type CalendarSource = Readonly<{
   id: string; label: string; calendar_timezone: string;
-  allowed_operations: readonly ('calendar.read_freebusy' | 'calendar.read_summary' | 'calendar.read_details')[];
 }>;
 export type CalendarSpan = Readonly<{ kind: 'date'; start: string; end_exclusive: string }>
   | Readonly<{ kind: 'timed'; start: string; end: string; event_timezone: string }>;
@@ -72,13 +71,11 @@ function micros(value: string): bigint {
   return BigInt(Date.parse(`${value.slice(0, 19)}Z`)) * 1000n + BigInt(value.includes('.') ? value.slice(20, 26) : '0');
 }
 export function decodeCalendarSource(value: unknown): CalendarSource {
-  const row = object(value, ['id', 'label', 'allowed_operations', 'calendar_timezone']);
-  const ops = array(row.allowed_operations, 3);
-  if (!ops.length || new Set(ops).size !== ops.length || ops.some(op => typeof op !== 'string' || !['calendar.read_freebusy', 'calendar.read_summary', 'calendar.read_details'].includes(op))) return invalid();
-  return Object.freeze({ id: id(row.id), label: text(row.label, 128, true), calendar_timezone: zone(row.calendar_timezone), allowed_operations: Object.freeze([...ops]) }) as CalendarSource;
+  const row = object(value, ['id', 'label', 'calendar_timezone']);
+  return Object.freeze({ id: id(row.id), label: text(row.label, 128, true), calendar_timezone: zone(row.calendar_timezone) });
 }
 export function calendarSelectionKey(source: CalendarSource): string {
-  return JSON.stringify([source.id, source.label, source.calendar_timezone, source.allowed_operations]);
+  return JSON.stringify([source.id, source.label, source.calendar_timezone]);
 }
 export function decodeCalendarRead(value: unknown, expected: CalendarSource): CalendarRead {
   const row = object(value, ['schema_version', 'source_id', 'read_context', 'as_of', 'calendar_timezone', 'window', 'items', 'page']);
@@ -185,4 +182,113 @@ export function calendarDateSpan(start: string, exclusiveEnd: string): string {
   if (--day === 0) { if (--month === 0) { year--; month = 12; } day = days(year, month); }
   const last = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
   return start === last ? `All day · ${dateLabel(start)}` : `All day · ${dateLabel(start)}–${dateLabel(last)}`;
+}
+
+export type CalendarWindowKind = 'day' | 'week';
+export type CalendarCeiling = 'freebusy' | 'summary' | 'details';
+// SOURCE-authorized metadata is not evidence of event-level permission.
+export type CalendarSourceChoice = CalendarSource & Readonly<{
+  week_start: number; today: string; supported_window_kinds: readonly CalendarWindowKind[];
+  supported_ceilings: readonly CalendarCeiling[];
+}>;
+export type CalendarSourceView = Readonly<{
+  schema_version: 1; read_context: string; as_of: string; sources: readonly CalendarSourceChoice[];
+}>;
+function choices<T extends string>(value: unknown, allowed: readonly T[]): readonly T[] {
+  const values = array(value, allowed.length);
+  if (!values.length || new Set(values).size !== values.length || values.some(v => typeof v !== 'string' || !allowed.includes(v as T))) return invalid();
+  return Object.freeze([...values]) as readonly T[];
+}
+export function decodeCalendarSourceView(value: unknown): CalendarSourceView {
+  const row = object(value, ['schema_version', 'read_context', 'as_of', 'sources']);
+  if (row.schema_version !== 1) return invalid();
+  const seen = new Set<string>();
+  const sources = array(row.sources, 64).map(raw => {
+    const choice = object(raw, ['id', 'label', 'calendar_timezone', 'week_start', 'today', 'supported_window_kinds', 'supported_ceilings']);
+    const identifier = id(choice.id);
+    if (seen.has(identifier) || !Number.isInteger(choice.week_start) || (choice.week_start as number) < 1 || (choice.week_start as number) > 7) return invalid();
+    seen.add(identifier);
+    return Object.freeze({ id: identifier, label: text(choice.label, 128, true), calendar_timezone: zone(choice.calendar_timezone),
+      week_start: choice.week_start as number, today: date(choice.today),
+      supported_window_kinds: choices(choice.supported_window_kinds, ['day', 'week'] as const),
+      supported_ceilings: choices(choice.supported_ceilings, ['freebusy', 'summary', 'details'] as const) });
+  });
+  const result: CalendarSourceView = Object.freeze({ schema_version: 1, read_context: id(row.read_context), as_of: utc(row.as_of), sources: Object.freeze(sources) });
+  if (new TextEncoder().encode(JSON.stringify(result)).length > maxBytes) return invalid();
+  // Root validates today against its server clock in the source IANA zone.
+  // Do not replace that civil date using the browser's clock or zone database.
+  return result;
+}
+export type CalendarIntent = Readonly<{ sourceId: string; chosenDate: string; kind: CalendarWindowKind; ceiling: CalendarCeiling }>;
+export type CalendarWorkspacePorts = {
+  view: (request: { signal: AbortSignal }) => Promise<unknown>;
+  read: (request: CalendarIntent & { signal: AbortSignal }) => Promise<unknown>;
+};
+export type CalendarWorkspaceState = { kind: 'idle' | 'loading' | 'signed_out' | 'forbidden' }
+  | { kind: 'error'; message: string }
+  | { kind: 'ready'; view: CalendarSourceView; intent: CalendarIntent | null; agenda: CalendarRead | null; reading: boolean; error: string | null };
+export class CalendarWorkspaceReader {
+  private generation = 0;
+  private pending: AbortController | null = null;
+  private stopped = false;
+  private signedOut = false;
+  private snapshot: CalendarWorkspaceState = { kind: 'idle' };
+  constructor(private ports: CalendarWorkspacePorts, private publish: (state: CalendarWorkspaceState) => void, private reauthenticate: () => void) {}
+  getSnapshot() { return this.snapshot; }
+  private emit(state: CalendarWorkspaceState) { this.snapshot = state; this.publish(state); }
+  private begin() { this.pending?.abort(); const controller = new AbortController(); this.pending = controller; return { controller, generation: ++this.generation }; }
+  private current(generation: number, signal: AbortSignal) { return !this.stopped && generation === this.generation && !signal.aborted; }
+  private failure(error: unknown) {
+    const status = error && typeof error === 'object' && 'status' in error ? error.status : undefined;
+    if (status === 401) { this.signedOut = true; this.emit({ kind: 'signed_out' }); this.reauthenticate(); }
+    else if (status === 403) this.emit({ kind: 'forbidden' });
+    else this.emit({ kind: 'error', message: 'Calendar is unavailable. Refresh calendars to try again.' });
+  }
+  async loadView() {
+    if (this.stopped || this.signedOut) return;
+    const { generation, controller } = this.begin(); this.emit({ kind: 'loading' });
+    try {
+      const raw = await this.ports.view({ signal: controller.signal });
+      if (!this.current(generation, controller.signal)) return;
+      const view = decodeCalendarSourceView(raw);
+      this.emit({ kind: 'ready', view, intent: null, agenda: null, reading: false, error: null });
+      if (view.sources.length === 1) await this.select(view.sources[0].id);
+    } catch (error) { if (this.current(generation, controller.signal)) this.failure(error); }
+  }
+  async select(sourceId: string) {
+    if (this.stopped || this.signedOut || this.snapshot.kind !== 'ready') return;
+    const source = this.snapshot.view.sources.find(row => row.id === sourceId);
+    if (!source) { this.begin(); this.emit({ ...this.snapshot, intent: null, agenda: null, reading: false, error: null }); return; }
+    await this.choose({ sourceId, chosenDate: source.today, kind: source.supported_window_kinds.includes('day') ? 'day' : 'week',
+      ceiling: source.supported_ceilings.includes('details') ? 'details' : source.supported_ceilings.includes('summary') ? 'summary' : 'freebusy' });
+  }
+  async choose(intent: CalendarIntent) {
+    if (this.stopped || this.signedOut || this.snapshot.kind !== 'ready') return;
+    const view = this.snapshot.view, source = view.sources.find(row => row.id === intent.sourceId);
+    const { generation, controller } = this.begin();
+    if (!source || !source.supported_window_kinds.includes(intent.kind) || !source.supported_ceilings.includes(intent.ceiling)) {
+      this.emit({ kind: 'ready', view, intent: null, agenda: null, reading: false, error: 'Choose an available calendar and view.' }); return;
+    }
+    const selection = Object.freeze({ sourceId: source.id, chosenDate: intent.chosenDate, kind: intent.kind, ceiling: intent.ceiling });
+    try { date(selection.chosenDate); } catch {
+      this.emit({ kind: 'ready', view, intent: selection, agenda: null, reading: false, error: 'Choose a valid date.' }); return;
+    }
+    this.emit({ kind: 'ready', view, intent: selection, agenda: null, reading: true, error: null });
+    try {
+      const raw = await this.ports.read({ ...selection, signal: controller.signal });
+      if (!this.current(generation, controller.signal)) return;
+      const data = decodeCalendarRead(raw, source);
+      // Ceiling limits the request; a lower server projection is always valid.
+      const levels = { freebusy: 0, summary: 1, details: 2 };
+      if (data.items.some(item => levels[item.projection] > levels[selection.ceiling])) return invalid();
+      this.emit({ kind: 'ready', view, intent: selection, agenda: data, reading: false, error: null });
+    } catch (error) {
+      if (!this.current(generation, controller.signal)) return;
+      const status = error && typeof error === 'object' && 'status' in error ? error.status : undefined;
+      if (status === 401 || status === 403) this.failure(error);
+      else this.emit({ kind: 'ready', view, intent: selection, agenda: null, reading: false, error: 'This calendar could not be read. Refresh to try again.' });
+    }
+  }
+  async refresh() { if (this.snapshot.kind === 'ready' && this.snapshot.intent) await this.choose(this.snapshot.intent); }
+  dispose() { this.stopped = true; this.generation++; this.pending?.abort(); this.pending = null; this.emit({ kind: 'idle' }); this.publish = () => {}; this.reauthenticate = () => {}; }
 }

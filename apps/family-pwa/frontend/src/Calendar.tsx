@@ -28,8 +28,9 @@ export default function Calendar({ source, requestKey, read, onReauthenticate }:
   const heading = useRef<HTMLHeadingElement>(null);
   const ports = useRef({ read, onReauthenticate });
   ports.current = { read, onReauthenticate };
-  // The parent changes requestKey for its selected complete window. Neither the
-  // component nor the port builds a URL, auth header, clock or window boundary.
+  // Source metadata carries no event grants. The parent changes requestKey for
+  // its selected complete window. Neither component nor port builds a URL,
+  // auth header, clock or window boundary.
   const selectionKey = calendarSelectionKey(source);
   const latestSelection = useRef({ selectionKey, requestKey });
   if (latestSelection.current.selectionKey !== selectionKey || latestSelection.current.requestKey !== requestKey) {
