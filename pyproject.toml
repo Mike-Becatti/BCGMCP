@@ -11,6 +11,14 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
+calendar = [
+    "icalendar==7.3.3",
+    "python-dateutil==2.9.0.post0",
+    "six==1.17.0",
+    "tzdata==2026.6",
+    "typing-extensions==4.15.0; python_version < '3.11'",
+    "typing-extensions==4.16.0; python_version >= '3.11' and python_version < '3.13'",
+]
 family-security = [
     "tzdata==2026.6; sys_platform == 'win32'",
     "cryptography==51.0.1",
