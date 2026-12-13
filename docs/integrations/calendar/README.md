@@ -4,6 +4,13 @@ Status: inert, account-independent source candidate. No runtime registration,
 source grants, policy changes, database migrations, live reads, or provider writes.
 All upstream responses in tests are synthetic. They are not live acceptance.
 
+Initial window-port compatibility base: verified local and authoritative remote
+default `main` at `6ecf3822c89a3a29881853f554590dbca80d8d2d`. Final source and
+actual dependency-byte evidence are in the ignored handoff manifest; concurrent
+canonical commits are not silently substituted for tested behavior. Earlier
+revision evidence below is historical. New window code remains a dormant review candidate;
+this work did not verify a deployed calendar artifact.
+
 ## Source evidence and ownership
 
 Remote `https://github.com/Mike-Becatti/BCGMCP.git` default `main` was queried
@@ -28,6 +35,101 @@ Core owns Git staging/review/commits/pushes. Existing shared work is untouched.
 The held task smoke module, test, and live-smoke document were not read or imported.
 
 ## Built interfaces
+
+### Google complete-window port and pure projection handshake
+
+`window_read.py` is separate from master/cursor synchronization. Core constructs
+the port from its closed trusted read specification; this module imports no Root
+read-spec/security-source-access/coordinator type and registers no tools.
+
+```python
+GoogleWindowReadAdapter(source: CalendarSource, transport: WindowReadTransport,
+                        resolve_zone: ZoneResolver)
+adapter.read_window(window: QueryWindow, *, budget: WindowReadBudget,
+                    before_read: Callable[[], None]) -> CompleteWindowBatch
+
+CompleteWindowBatch(source_id: UUID, window: QueryWindow,
+                    events: tuple[EventFacts, ...], usage: WindowReadUsage)
+WindowReadUsage(gets: int, pages: int, events: int, bytes: int)
+```
+
+The batch is an internal complete result or the call raises; it has no cursor or
+partial-page result. Source/provider IDs, UID and per-event ETag are internal facts,
+never a new public DTO. Completion means all pages of the provider query completed,
+not an atomic snapshot guarantee during concurrent provider edits. Raw rows,
+including cancellations and failed inputs, consume the shared budget.
+
+Every successfully parsed root `items` array is charged at its full observed
+length before envelope kind, page-size, cursor, quota, or row normalization
+validation. An invalid page is never truncated or salvaged. The counter records
+actual observed rows even beyond quota or when a later clock/deadline check
+fails. Exhausted quotas block further GETs; a shared over-quota observation also
+prevents completion of another in-flight window. A valid final page may complete
+at exactly the event quota. Invalid JSON or a root without an items array retains
+the existing conservative response-byte accounting without inventing a row count.
+
+`WindowReadLimits` defaults/hard maxima:8 GETs,8 pages,2000 raw rows,8MiB total
+response bytes,1MiB/page,250 rows/page,10-second total deadline,2-second request
+timeout. Values may be narrowed only. One `WindowReadBudget` spans the closed
+operation, even across adapters/sources, with atomic counter and byte-reservation
+accounting. Request caps reserve remaining bytes before IO, unused bytes are
+refunded and unknown transport failures consume their full reservation. The
+trusted transport must actually enforce wire/decompressed caps and timeouts.
+An8MiB raw/internal budget is NOT an8MiB serialized MCP packet guarantee; Core
+must separately bound serialized output below its transport limit.
+
+Transport callable:
+
+```python
+request(method, url, *, headers, body, timeout_seconds, max_response_bytes)
+    -> ReadResponse
+```
+
+There is no real transport or credential loader here. The injected transport must
+perform no IO during construction, retry, redirect, or account/credential fallback.
+Before EVERY provider request, a mandatory trusted synchronous `before_read()`
+must return exactly None. Async functions/returned awaitables reject before IO.
+Its authentication/audit exceptions propagate unchanged outside the availability
+catch. Remaining deadline/timeout/byte cap is remeasured after the callback, and
+quota/deadline is checked after responses and while processing rows.
+
+Each page uses the same configured source and window with lowercase
+`singleEvents=true`, `showDeleted=false`, bounded maxResults, `timeMin`, `timeMax`,
+`orderBy=startTime` and the trusted source timezone. No syncToken request, source
+listing, masters-as-agenda, caller URL or account-wide fallback is provided. A
+final nextSyncToken response hint is validated but ignored/not returned. Primary/
+default aliases reject. Fractional-second windows reject before IO because Google
+ignores fractional query bounds; no silent narrowing or widening is performed.
+
+The initial strict response contract requires `kind=calendar#events` and an
+explicit items array (empty allowed). Invalid/duplicate JSON keys, malformed or
+truncated pages, invalid/cyclic tokens, duplicate provider IDs, conflicting series
+original-start identities, masters, mixed DATE/timed RID, out-of-window active
+events and invalid order reject the entire window. Cancelled rows consume budget
+but are omitted from the agenda. Moved instances retain their original RID even
+when that original start lies outside the query. Live compatibility of these
+strict constraints still needs operator-approved acceptance.
+
+`projection.py` now exposes typed public domain helpers:
+
+```python
+classify_event_resource(source: CalendarSource, event: EventFacts) -> ResourceRef
+project_event(event: EventFacts, authorized_projection: CalendarProjection)
+    -> dict | None
+```
+
+`CalendarProjection` is FREE_BUSY/SUMMARY/DETAILS. Classification preserves exact
+source owner/sharing/collection and narrows provider-private/confidential records
+to PRIVATE. It does not authorize anything. Core must derive the enum from a fresh
+canonical DURABLE batch decision; enum possession itself is not authority. The
+pure helper whitelists time/busy fields, then title for SUMMARY and body/location
+for DETAILS. No IDs, UID, ETag or attendees are emitted. Legacy `project_events`
+delegates to both helpers and retains its old opaque-ID output only for parity;
+it is not the new Core wire facade or a replacement durable authority.
+
+This chunk does not implement CalDAV complete-agenda bridging, a local Day/Week
+window helper, Root read-spec/source selection, durable source/context credential
+gates, final projection audit, cache persistence or runtime/PWA wiring.
 
 `models.py` defines immutable account/source bindings, distinct exclusive-end
 all-day dates and aware timed spans, source-scoped event/occurrence identities,
@@ -158,14 +260,15 @@ exactly at query start is excluded. DATE generation and original RID remain inta
 
 ## Tested checkpoint
 
-74 explicit tests pass using the following command, including nine weekly BYDAY
+96 explicit tests pass using the following command: previous74 plus22 Google
+window/budget/pure-helper tests. The previous suite includes nine weekly BYDAY
 tests added to the previously reviewed65. Four fold/UTC-boundary tests
 were added for R-CAL3 after reproducing its failure before the fix. Two visibility regressions
 and three period-budget regressions were added after independent review; three
 older filtered-rule tests were adjusted to the newly documented rejected subset.
 
 ```powershell
-& '.\.mcp-auth\calendar-test-env\Scripts\python.exe' -B -W error -m unittest tests.integrations.calendar.test_google tests.integrations.calendar.test_caldav tests.integrations.calendar.test_projection tests.integrations.calendar.test_deduplication tests.integrations.calendar.test_mutations tests.integrations.calendar.test_ics -v
+& '.\.mcp-auth\calendar-test-env\Scripts\python.exe' -B -W error -m unittest tests.integrations.calendar.test_google tests.integrations.calendar.test_caldav tests.integrations.calendar.test_projection tests.integrations.calendar.test_deduplication tests.integrations.calendar.test_mutations tests.integrations.calendar.test_ics tests.integrations.calendar.test_window_read -v
 ```
 
 Core prepared the isolated local test environment with icalendar7.3.3,

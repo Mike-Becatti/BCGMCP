@@ -1,6 +1,6 @@
 # Calendar owned-path handoff
 
-Disposition: bounded WEEKLY nonordinal BYDAY candidate, pending independent review.
+Disposition: Google complete-window and pure-projection candidate, pending review.
 No activation/deployment.
 
 Compatibility revision: local main c956d002af8f0034eba889c15038b37fbafd4cba plus
@@ -43,8 +43,8 @@ fixture accounts/members/IDs are synthetic.
 
 ## Actual validation and limits
 
-74 tests pass under Core's isolated calendar virtual environment, selected by the
-six exact module names in README. No global discovery. This validates fake transports,
+96 tests pass under Core's isolated calendar virtual environment, selected by the
+seven exact module names in README. No global discovery. This validates fake transports,
 model bounds, existing canonical policy projection, conservative deduplication,
 immutable update/delete plans, and real-library bounded ICS/recurrence behavior.
 It does not prove live OAuth, iCloud discovery, arbitrary RFC5545 support,
@@ -55,7 +55,7 @@ Windows sandbox process launch failed32; the ordinary escalation mechanism
 succeeded. Standalone Python/Azure CLI runtimes lacked tzdata; the existing PWA
 venv supplied it without any installation by Calendar.
 
-Latest usage checkpoint: 25% used, 75% remaining in the 10080-minute window.
+Latest usage checkpoint: 28% used, 72% remaining in the 10080-minute window.
 No reset credits, purchases or model changes. Guard remains: no substantial new
 chunk at <=35% remaining; checkpoint and pause at <=30%; missing usage pauses.
 Feature work deadline remains 07:30 America/New_York December13 through Chief.
@@ -143,3 +143,60 @@ owned files unchanged, no new public paths. Nine new tests plus previous65 pass.
 Full20-file/18-import raw hashes, environment and final source revision are recorded
 in the ignored handoff manifest. No source-access work in progress was imported,
 and no shared/security/lock/runtime/PWA/provider/account/Git change was made.
+
+## Google window-read / pure-projection domain prerequisite
+
+Compatibility target verified local+remote main6ecf3822c89a3a29881853f554590dbca80d8d2d.
+New owned files:window_read.py and test_window_read.py. Existing owned edits:
+projection.py (public pure helpers and legacy delegation),README.md,checkpoint.md.
+Full owned manifest22files; no other public path/dependency/shared change. The
+prior20 files remain the reviewed dormant baseline except those3 edits.
+
+CompleteWindowBatch contains private source_id/window/tupleEventFacts/aggregate
+usage only, no partial cursor. Required sync/exactNone before_read runs before
+every GET outside checked_read catches; callback exceptions remain identical.
+Time/byte allowance is remeasured after the callback. Shared atomic8GET/8page/
+2000rawrow/8MiB budgets,1MiBpage/10stotal/2srequest caps are tested with narrowing,
+reservations/refunds/unknown-failure charging, deadline expiry and no reset across
+sources. Raw/internal byte quotas do not prove serialized MCP packet size.
+
+Google WINDOW uses expanded single events and stable timeMin/timeMax/startTime;
+sync masters/cursors are not substituted. Strict schema/pagination/order/duplicate/
+RID/window checks complete all pages or fail whole. DATE, moved original RID,
+private/confidential and cancelled records are handled by existing models. New
+project_event is an ID-free content whitelist, not authorization; public resource
+classification exactly matches legacy private/owner/sharing behavior. Legacy
+project_events parity remains, but Core must use durable batch decisions and a
+separately bounded wire DTO. No Root ReadSpec/security3/source-access import,
+coordinator/PWA/runtime integration, real transport, provider/account/credential
+call, CalDAV complete bridge or local Day/Week window helper is claimed.
+
+Previous74 plus22new explicit tests pass; socket calls blocked in synthetic tests.
+Exact API/limits/support constraints are in README; raw hashes/diff/environment
+and source/dependency evidence are in ignored handoff artifacts. Hold for Core
+independent review before integration or activation. Deployment not verified.
+
+## CAL-WIN-R1 parsed-array accounting correction
+
+At local and queried remote default main
+`afe232b6c56f9e8d76431dc646367c3839aa48a4`, independent review found that an
+oversized parsed page failed before its raw rows were charged. The exact
+page-size-one/event-quota-one/two-row regression reproduced zero observed rows.
+New tests were run red before implementation; the correction charges the entire
+observable root items array before kind, size, cursor, quota, or normalization
+rejection. Counts remain atomic and reflect observed work even after deadline or
+clock failure. A locked completion snapshot rejects a concurrent shared overrun;
+exact-quota and empty valid completion retain their behavior. No partial result
+or row truncation is introduced.
+
+The correction touches only window_read.py, test_window_read.py, README.md, and
+this checkpoint. Seven added regressions cover malformed arrays/rows, quota reuse,
+deadline accounting, exact/empty completion, concurrent charges, and an actual
+adapter's completion after another in-flight read overruns the budget. The
+explicit window/projection/HTTPS modules pass together; prior unchanged test
+modules are not claimed rerun. The separate HTTPS transport/source/test/document
+three-file checkpoint remains byte-identical for its independent review. New
+ignored evidence supersedes the original window manifest without rewriting it.
+No limits, public source/transport API, canonical security, provider accounts,
+dependencies, Git release, or runtime activation are changed. Deployment remains
+unverified; hold for independent review.
