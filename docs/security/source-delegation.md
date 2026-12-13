@@ -17,7 +17,7 @@ not proof that an actual provider account or credential has been verified.
 
 `SourceBinding(source_id, account, binding_version, resource,
 provider_source_key, endpoint_policy_id, endpoint_policy_version,
-transport_fingerprint, active=False)`
+transport_fingerprint, interpretation_fingerprint, active=False)`
 binds that account to a canonical actual source resource. The resource household
 must match the account. Its type is `calendar.source` or
 `home_assistant.instance` for the corresponding audience; its ID and collection
@@ -38,13 +38,27 @@ loader and reviewed integration must establish those facts.
 canonical metadata: source/resource/household/account identities, owner/sharing/
 sensitivity, provider kind/account/source keys, both active flags and versions,
 the entire secret reference including custodian/version, and endpoint-policy ID
-and endpoint policy version/transport digest. Secret values are neither read nor hashed. Ordering is
+and endpoint policy version/transport digest plus interpretation digest. Secret values are neither read nor hashed. Ordering is
 canonical; null and text remain distinct. Same-version secret-reference or
 endpoint substitution changes the digest. The digest is internal metadata, not
 a permission, secret permit, encryption, or proof of current configuration.
 Core must derive and verify the transport digest from the full approved endpoint
 policy, including its version. This metadata module only validates digest format;
 it neither constructs a network policy nor proves the supplied policy is safe.
+
+`interpretation_fingerprint` is required exact lowercase 64-hex metadata. Core
+must derive it from the complete closed, trusted read/interpretation specification,
+not a caller value or an HTTP-request digest alone. For Calendar that includes
+zone, parser/query limits, profile and scope; for HA it includes the approved
+identity manifest. The security model validates the digest's format and commits
+it, but does not construct or verify that specification. Even a same-version
+interpretation change invalidates the full binding fingerprint.
+
+This addition uses canonical payload `schema_version=2` and purpose
+`connector-source-binding-v2`; there is no v1 fallback. Older constructors missing
+the field fail closed. No active persisted source bindings exist, so no database
+migration or active-configuration edit accompanies this change. Future consumers
+must use the reviewed constructor and derive the trusted interpretation digest.
 
 `SourceBindingSnapshot(bindings)` copies bounded metadata into an immutable
 lookup. `require(household_id, connector_audience, source_id)` returns only a

@@ -98,6 +98,7 @@ class SourceBinding:
     endpoint_policy_id: str
     endpoint_policy_version: int
     transport_fingerprint: str
+    interpretation_fingerprint: str
     active: bool = False
 
     def __post_init__(self) -> None:
@@ -114,6 +115,9 @@ class SourceBinding:
                 or type(self.transport_fingerprint) is not str
                 or re.fullmatch(r"[0-9a-f]{64}", self.transport_fingerprint) is None):
             raise SourceBindingError("source.invalid_transport_binding")
+        if (type(self.interpretation_fingerprint) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", self.interpretation_fingerprint) is None):
+            raise SourceBindingError("source.invalid_interpretation_binding")
         resource = self.resource
         _uuid(resource.household_id)
         if resource.owner_principal_id is not None:
@@ -133,16 +137,17 @@ class SourceBinding:
 
 
 def source_binding_fingerprint(binding: SourceBinding) -> str:
-    """Commit metadata only, including same-version reference/endpoint changes."""
+    """Commit exact binding/interpretation metadata, never credential values."""
     if type(binding) is not SourceBinding:
         raise SourceBindingError("source.invalid_binding")
     account, ref = binding.account, binding.account.credential
     return canonical_task_digest({
-        "schema_version": 1, "purpose": "connector-source-binding-v1",
+        "schema_version": 2, "purpose": "connector-source-binding-v2",
         "source_id": str(binding.source_id), "binding_version": binding.binding_version,
         "resource": resource_json(binding.resource), "provider_source_key": binding.provider_source_key,
         "endpoint_policy_id": binding.endpoint_policy_id, "endpoint_policy_version": binding.endpoint_policy_version,
         "transport_fingerprint": binding.transport_fingerprint,
+        "interpretation_fingerprint": binding.interpretation_fingerprint,
         "active": binding.active,
         "account": {
             "account_id": str(account.account_id), "household_id": str(account.household_id),

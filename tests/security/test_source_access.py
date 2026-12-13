@@ -72,7 +72,7 @@ class SourceAccessTests(unittest.TestCase):
             resource = ResourceRef(base.household_id, resource_type, str(source_id),
                 collection_id=str(source_id), sharing_scope=SharingScope.HOUSEHOLD)
             self.bindings.append(SourceBinding(source_id, account, 1, resource,
-                "private-scope-" + str(number), "fixed-policy", 1, "a" * 64, True))
+                "private-scope-" + str(number), "fixed-policy", 1, "a" * 64, "c" * 64, True))
         self.calendar, self.ha, self.ungranted = self.bindings
         descriptors = (
             make_descriptor(tool_name="calendar_source_read", action=Action.VIEW, operation="calendar.source.read",
@@ -249,6 +249,22 @@ class SourceAccessTests(unittest.TestCase):
         self.secrets.hook = None
         self.assertIs(self.resolve(self.registry.values[0]), self.secrets.value)
         self.assertEqual([ref.version for ref in self.secrets.calls], [1, 2])
+
+    def test_interpretation_drift_during_lookup_returns_no_credential_without_reveal(self):
+        original = self.calendar
+        self.secrets.hook = lambda: self.change_binding(
+            lambda binding: replace(binding, interpretation_fingerprint="d" * 64))
+        returned = []
+        with patch.object(SecretValue, "reveal", side_effect=AssertionError("Never reveal")) as reveal:
+            with self.assertRaisesRegex(SourceAccessError, "^source.binding_changed$"):
+                returned.append(self.resolve())
+        self.assertEqual(returned, [])
+        reveal.assert_not_called()
+        self.assertEqual(self.secrets.calls, [original.account.credential])
+        current = self.registry.values[0]
+        self.assertEqual(original.binding_version, current.binding_version)
+        self.assertEqual(original.account, current.account)
+        self.assertEqual(original.transport_fingerprint, current.transport_fingerprint)
 
     def test_same_version_reference_source_and_endpoint_substitution_after_lookup_deny(self):
         original = self.calendar

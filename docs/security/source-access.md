@@ -58,6 +58,13 @@ clock. A change or revoked context returns no secret and tries no other version,
 account, source or ambient/latest credential. Account custodian and permitted
 caller may differ; only canonical source policy grants access.
 
+The expected full binding fingerprint includes the required server-derived
+interpretation fingerprint. Core must first bind the complete trusted read
+specification (including Calendar interpretation limits/profile/zone/scope or
+HA approved identity manifest), not merely HTTP shape or a caller digest.
+Interpretation drift during lookup therefore denies return even when account,
+credential, endpoint and binding versions are unchanged.
+
 The façade neither reveals nor serializes the value. It returns only an exact
 `SecretValue` to the future trusted Core read-transport factory. Secret-port
 exceptions and wrong return types become the stable

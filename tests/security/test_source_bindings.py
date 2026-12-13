@@ -1,5 +1,5 @@
 """Pure synthetic source metadata: no keys, database, loader or provider."""
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import FrozenInstanceError, fields, replace
 import unittest
 from unittest.mock import patch
 from uuid import UUID
@@ -27,7 +27,7 @@ def source(**changes):
         resource=ResourceRef(HOUSE, "calendar.source", str(SOURCE), OWNER,
                              collection_id=str(SOURCE), sensitivity="calendar"),
         provider_source_key="private-provider-source", endpoint_policy_id="calendar-fixed", endpoint_policy_version=1,
-        transport_fingerprint="a" * 64)
+        transport_fingerprint="a" * 64, interpretation_fingerprint="c" * 64)
     return SourceBinding(**(values | changes))
 
 
@@ -123,6 +123,28 @@ class SourceBindingTests(unittest.TestCase):
             with self.assertRaises(SourceBindingError):
                 source(endpoint_policy_id=value)
 
+    def test_interpretation_fingerprint_is_required_and_exact_bounded_hex(self):
+        base = source()
+        legacy_arguments = {field.name: getattr(base, field.name) for field in fields(base)
+                            if field.name != "interpretation_fingerprint"}
+        with self.assertRaises(TypeError):
+            SourceBinding(**legacy_arguments)
+        for value in (None, True, 1, {}, [], b"c" * 64, "", "c" * 63, "c" * 65, "C" * 64, "g" * 64):
+            with self.assertRaisesRegex(SourceBindingError, "^source.invalid_interpretation_binding$"):
+                source(interpretation_fingerprint=value)
+        self.assertEqual(source(interpretation_fingerprint="f" * 64).interpretation_fingerprint, "f" * 64)
+
+    def test_same_version_interpretation_change_invalidates_full_binding_digest(self):
+        original = source()
+        changed = replace(original, interpretation_fingerprint="d" * 64)
+        self.assertEqual(original.binding_version, changed.binding_version)
+        self.assertEqual(original.account, changed.account)
+        self.assertEqual(original.transport_fingerprint, changed.transport_fingerprint)
+        self.assertNotEqual(source_binding_fingerprint(original), source_binding_fingerprint(changed))
+        # Captured from the exact committed v1 synthetic fixture before this API change.
+        self.assertNotEqual(source_binding_fingerprint(original),
+            "28d5f6d8a205952b0a9d7e12c5f6f87f15129d44e42ae26c0a80b4934ae3ab44")
+
     def test_fingerprint_commits_all_account_and_credential_fields(self):
         base = source()
         original = source_binding_fingerprint(base)
@@ -155,6 +177,7 @@ class SourceBindingTests(unittest.TestCase):
         for changes in ({"binding_version": 2}, {"provider_source_key": "other-scope"},
                         {"endpoint_policy_id": "other-fixed"}, {"endpoint_policy_version": 2},
                         {"transport_fingerprint": "b" * 64},
+                        {"interpretation_fingerprint": "d" * 64},
                         {"active": False}):
             with self.subTest(source_fields=tuple(changes)):
                 self.assertNotEqual(original, source_binding_fingerprint(replace(base, **changes)))
@@ -179,6 +202,7 @@ class SourceBindingTests(unittest.TestCase):
         self.assertNotEqual(source_binding_fingerprint(base), source_binding_fingerprint(
             replace(base, account=replace(base.account, provider_account_key="null"))))
         fields = dict(active=base.active, transport_fingerprint=base.transport_fingerprint,
+            interpretation_fingerprint=base.interpretation_fingerprint,
             endpoint_policy_id=base.endpoint_policy_id, endpoint_policy_version=base.endpoint_policy_version,
             provider_source_key=base.provider_source_key,
             resource=base.resource, binding_version=base.binding_version,
