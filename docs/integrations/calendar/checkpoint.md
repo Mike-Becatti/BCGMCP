@@ -1,6 +1,6 @@
 # Calendar owned-path handoff
 
-Disposition: narrow R-CAL3 remediation candidate, pending re-review.
+Disposition: bounded WEEKLY nonordinal BYDAY candidate, pending independent review.
 No activation/deployment.
 
 Compatibility revision: local main c956d002af8f0034eba889c15038b37fbafd4cba plus
@@ -43,7 +43,7 @@ fixture accounts/members/IDs are synthetic.
 
 ## Actual validation and limits
 
-65 tests pass under Core's isolated calendar virtual environment, selected by the
+74 tests pass under Core's isolated calendar virtual environment, selected by the
 six exact module names in README. No global discovery. This validates fake transports,
 model bounds, existing canonical policy projection, conservative deduplication,
 immutable update/delete plans, and real-library bounded ICS/recurrence behavior.
@@ -55,7 +55,7 @@ Windows sandbox process launch failed32; the ordinary escalation mechanism
 succeeded. Standalone Python/Azure CLI runtimes lacked tzdata; the existing PWA
 venv supplied it without any installation by Calendar.
 
-Latest usage checkpoint: 24% used, 76% remaining in the 10080-minute window.
+Latest usage checkpoint: 25% used, 75% remaining in the 10080-minute window.
 No reset credits, purchases or model changes. Guard remains: no substantial new
 chunk at <=35% remaining; checkpoint and pause at <=30%; missing usage pauses.
 Feature work deadline remains 07:30 America/New_York December13 through Chief.
@@ -120,3 +120,26 @@ recurrence.py, test_ics.py, README.md and checkpoint.md; other16 owned paths ret
 slice3 bytes. No new public paths or shared/dependency changes. Validation source:
 local and queried remote main e9d701bdee483faa0225d9e87fc9d5c3fe24fbcd; actual imported
 dependency byte equivalence is captured in ignored evidence. Deployment not verified.
+
+## Bounded weekly capability
+
+The prior20-file calendar checkpoint was independently closed and committed at
+8a1d42d61e33baf5d1f53a5dd8f1054e1fd71db2, remaining dormant. This next chunk adds
+only WEEKLY BYDAY with unique nonordinal weekday tokens. DTSTART's weekday must
+match BYDAY; earlier slots in the first WKST-aligned week do not consume COUNT.
+INTERVAL advances whole aligned weeks, while COUNT remains global from DTSTART.
+All other BY selectors, ordinal weekdays and mismatched seeds fail explicitly.
+
+Finite week ordinals and selected day offsets are constructed directly after
+reserving physical-week plus candidate-check work, never via sparse dateutil
+filter iteration. Pre-start/out-of-window/gap checks are included in the reservation.
+No output means no extra search: tests count finite visits even for zero results.
+COUNT ends mid-week or at week-end without extra candidate/period lookahead.
+UTC UNTIL/window comparisons, DST gap/fold behavior, DATE exclusive ends and
+moved/cancelled original RID identities remain covered. No new parser/dependency.
+
+Exact delta remains recurrence.py/test_ics.py/README.md/checkpoint.md only; other16
+owned files unchanged, no new public paths. Nine new tests plus previous65 pass.
+Full20-file/18-import raw hashes, environment and final source revision are recorded
+in the ignored handoff manifest. No source-access work in progress was imported,
+and no shared/security/lock/runtime/PWA/provider/account/Git change was made.

@@ -22,6 +22,60 @@ class ExpansionLimits:
                 raise CalendarError("calendar.invalid_expansion_limits")
 
 
+_WEEKDAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+
+
+def _weekly_period_starts(first_ordinal, periods, interval):
+    for index in range(periods):
+        yield first_ordinal + index * 7 * interval
+
+
+def _weekly_position(ordinal, anchor):
+    # The containing first week can precede DTSTART (or date.min). Such slots
+    # are still admitted candidate checks, but never occurrences or COUNT units.
+    if ordinal < anchor.date().toordinal() or ordinal > date.max.toordinal():
+        return None
+    return datetime.combine(date.fromordinal(ordinal), anchor.replace(tzinfo=None).time())
+
+
+def _weekly_byday_values(anchor, anchor_cutoff, upper, period_upper, zone,
+                         all_day, weekdays, week_start, interval, count, limits, budget):
+    first = anchor.date().toordinal() - (anchor.weekday() - week_start) % 7
+    offsets = tuple(sorted((weekday - week_start) % 7 for weekday in weekdays))
+    periods = (period_upper.date().toordinal() - first) // (7 * interval) + 1
+    work = periods * (1 + len(offsets))  # physical weeks plus candidate checks
+    if work > budget[0]:
+        raise CalendarError("calendar.recurrence_work_budget")
+    budget[0] -= work
+    yielded = 0
+    for first_day in _weekly_period_starts(first, periods, interval):
+        for offset in offsets:
+            if count is not None and yielded >= count:
+                return
+            value = _weekly_position(first_day + offset, anchor)
+            if value is None:
+                continue
+            if all_day:
+                if value < anchor_cutoff or value > upper:
+                    continue
+                instant = value.date()
+            else:
+                try:
+                    instant = local_instant(value, zone)
+                except CalendarError as exc:
+                    if str(exc) == "calendar.nonexistent_local_time":
+                        continue
+                    raise
+                if instant < anchor_cutoff or instant > upper:
+                    continue
+            if yielded >= limits.max_instances:
+                raise CalendarError("calendar.recurrence_instance_budget")
+            yielded += 1
+            yield instant
+            if count is not None and yielded >= count:
+                return
+
+
 def _rule_values(event, window, zone, limits, budget):
     from icalendar import vRecur
     from dateutil.rrule import rrulestr
@@ -30,11 +84,12 @@ def _rule_values(event, window, zone, limits, budget):
         rule = vRecur.from_ical(event.rule.decode("utf-8"))
     except Exception:
         raise CalendarError("calendar.invalid_recurrence_rule") from None
-    # dateutil checks UNTIL only after finding a candidate. Reject every
-    # filtering selector before evaluation: no-candidate scans cannot be stopped
+    # dateutil checks UNTIL only after finding a candidate. Never send
+    # filtering selectors to it: no-candidate scans cannot be stopped
     # by UNTIL or an output counter. This subset generates one dense position
     # per period, permitting an exact precomputed period/count budget.
-    allowed = {"FREQ", "INTERVAL", "COUNT", "UNTIL", "WKST"}
+    # WEEKLY nonordinal BYDAY uses a separate finite candidate path below.
+    allowed = {"FREQ", "INTERVAL", "COUNT", "UNTIL", "WKST", "BYDAY"}
     if set(rule) - allowed or rule.get("FREQ") not in (["DAILY"], ["WEEKLY"], ["MONTHLY"], ["YEARLY"]):
         raise CalendarError("calendar.unsupported_recurrence_rule")
     for key in ("FREQ", "INTERVAL", "COUNT", "UNTIL", "WKST"):
@@ -51,8 +106,19 @@ def _rule_values(event, window, zone, limits, budget):
     if rule.get("WKST", ["MO"])[0] not in {"MO", "TU", "WE", "TH", "FR", "SA", "SU"}:
         raise CalendarError("calendar.unsupported_recurrence_rule")
     rule.setdefault("WKST", ["MO"])  # RFC default, independent of host calendar settings
+    weekdays = None
+    if "BYDAY" in rule:
+        tokens = tuple(map(str, rule["BYDAY"]))
+        if (rule["FREQ"] != ["WEEKLY"] or not 1 <= len(tokens) <= 7
+                or len(set(tokens)) != len(tokens) or any(token not in _WEEKDAYS for token in tokens)):
+            raise CalendarError("calendar.unsupported_recurrence_rule")
+        weekdays = tuple(_WEEKDAYS.index(token) for token in tokens)
     all_day = isinstance(event.facts.span, AllDaySpan)
     anchor = datetime.combine(event.start_wall, time.min) if all_day else event.start_wall.replace(tzinfo=zone)
+    if weekdays is not None and anchor.weekday() not in weekdays:
+        # RFC DTSTART should match its recurrence pattern; do not invent COUNT
+        # semantics for an inconsistent seed plus a different BYDAY pattern.
+        raise CalendarError("calendar.unsupported_weekly_start")
     # Local dates determine physical recurrence periods, but every TIMED
     # ordering decision uses UTC. Same-ZoneInfo datetime comparisons otherwise
     # compare wall clocks and ignore fold (01:30 fold0 < 01:15 fold1 in UTC).
@@ -79,6 +145,11 @@ def _rule_values(event, window, zone, limits, budget):
     if upper < anchor_cutoff:
         return
     period_upper = upper if all_day else upper.astimezone(zone)
+    if weekdays is not None:
+        yield from _weekly_byday_values(anchor, anchor_cutoff, upper, period_upper, zone,
+                                        all_day, weekdays, _WEEKDAYS.index(str(rule["WKST"][0])),
+                                        interval, count, limits, budget)
+        return
     if frequency == "DAILY":
         periods = (period_upper.date() - anchor.date()).days // interval + 1
     elif frequency == "WEEKLY":

@@ -316,6 +316,152 @@ class IcsTests(unittest.TestCase):
             with self.subTest(until=until,end=end):
                 self.assertEqual(len(self.expand(raw,query)), expected)
 
+    def test_weekly_byday_monday_wednesday_friday_preserves_walltime(self):
+        raw = document(timed('FREQ=WEEKLY;BYDAY=FR,MO,WE;COUNT=6', '20260105T090000', '20260105T100000'))
+        values = self.expand(raw, window('2026-01-05','2026-01-20'))
+        self.assertEqual([e.start_wall.day for e in values], [5,7,9,12,14,16])
+        self.assertEqual([e.start_wall.hour for e in values], [9]*6)
+        self.assertEqual([e.facts.span.start.hour for e in values], [14]*6)
+        self.assertTrue(all(e.facts.identity.original_start == e.facts.span.start for e in values))
+
+    def test_weekly_byday_interval_is_aligned_to_explicit_week_start(self):
+        for wkst, expected in (('MO', [date(2026,1,6),date(2026,1,11),date(2026,1,20),date(2026,1,25)]),
+                               ('SU', [date(2026,1,6),date(2026,1,18),date(2026,1,20),date(2026,2,1)])):
+            raw = document(vevent('DTSTART;VALUE=DATE:20260106\nRRULE:FREQ=WEEKLY;BYDAY=SU,TU;INTERVAL=2;COUNT=4;WKST='+wkst))
+            with self.subTest(wkst=wkst):
+                values = self.expand(raw, window('2026-01-01','2026-02-10'), ExpansionLimits(max_work=9))
+                self.assertEqual([e.start_wall for e in values], expected)
+        default = document(vevent('DTSTART;VALUE=DATE:20260106\nRRULE:FREQ=WEEKLY;BYDAY=SU,TU;INTERVAL=2;COUNT=4'))
+        with patch('calendar.firstweekday', return_value=6):
+            result = self.expand(default,window('2026-01-01','2026-02-10'))
+        self.assertEqual([e.start_wall for e in result], [date(2026,1,6),date(2026,1,11),date(2026,1,20),date(2026,1,25)])
+
+    def test_weekly_byday_count_midweek_excludes_pre_dtstart_slots(self):
+        import home_mcp_server.integrations.calendar.recurrence as recurrence
+
+        raw = document(vevent('DTSTART;VALUE=DATE:20260107\nRRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR;COUNT=3'))
+        original, visits = recurrence._weekly_period_starts, []
+
+        def measured(first, periods, interval):
+            for position in original(first, periods, interval):
+                visits.append(position)
+                if len(visits) > 2:
+                    raise AssertionError('extra weekly period')
+                yield position
+
+        with patch.object(recurrence, '_weekly_period_starts', measured), \
+             patch.object(recurrence, '_weekly_position', wraps=recurrence._weekly_position) as candidates:
+            result = self.expand(raw, window('2026-01-07','2026-01-14'), ExpansionLimits(max_work=8))
+            self.assertEqual(candidates.call_count, 4)  # pre-startMO, WE, FR, nextMO
+        self.assertEqual(len(visits), 2)
+        self.assertEqual([e.start_wall.day for e in result], [7,9,12])
+        # Start after the last all-day occurrence ends in the trusted source zone.
+        self.assertEqual(self.expand(raw,window('2026-01-14','2026-01-17')), ())
+
+    def test_weekly_byday_count_at_week_end_has_no_period_lookahead(self):
+        import home_mcp_server.integrations.calendar.recurrence as recurrence
+
+        raw = document(vevent('DTSTART;VALUE=DATE:20260105\nRRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR;COUNT=3'))
+        original, visits = recurrence._weekly_period_starts, []
+
+        def measured(first, periods, interval):
+            for position in original(first, periods, interval):
+                visits.append(position)
+                if len(visits) > 1:
+                    raise AssertionError('COUNT must finish without a second-week visit')
+                yield position
+
+        with patch.object(recurrence, '_weekly_period_starts', measured), \
+             patch.object(recurrence, '_weekly_position', wraps=recurrence._weekly_position) as candidates:
+            result = self.expand(raw, window('2026-01-05','2026-01-20'))
+            self.assertEqual(candidates.call_count, 3)
+        self.assertEqual([e.start_wall.day for e in result], [5,7,9])
+
+    def test_weekly_byday_until_inclusive_query_end_exclusive(self):
+        for until, end, expected in (('20260107T135959Z','14:01:00',0),
+                                     ('20260107T140000Z','14:00:00',0),
+                                     ('20260107T140000Z','14:00:00.000001',1),
+                                     ('20260107T140001Z','14:01:00',1)):
+            raw = document(timed('FREQ=WEEKLY;BYDAY=MO,WE,FR;UNTIL='+until, '20260105T090000', '20260105T100000'))
+            query = QueryWindow(datetime(2026,1,7,14,tzinfo=timezone.utc),
+                                datetime.fromisoformat('2026-01-07T'+end+'+00:00')) if end != '14:00:00' else \
+                    QueryWindow(datetime(2026,1,7,13,tzinfo=timezone.utc),datetime(2026,1,7,14,tzinfo=timezone.utc))
+            with self.subTest(until=until,end=end):
+                self.assertEqual(len(self.expand(raw,query)), expected)
+        date_rule = document(vevent('DTSTART;VALUE=DATE:20260105\nRRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR;UNTIL=20260107'))
+        result = self.expand(date_rule,window('2026-01-05','2026-01-10'))
+        self.assertEqual([e.facts.span for e in result], [AllDaySpan(date(2026,1,5),date(2026,1,6)),
+                         AllDaySpan(date(2026,1,7),date(2026,1,8))])
+
+    def test_weekly_byday_date_span_moved_and_cancelled_original_rids(self):
+        master = vevent('DTSTART;VALUE=DATE:20260105\nDTEND;VALUE=DATE:20260106\nRRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR;COUNT=5')
+        moved = vevent('RECURRENCE-ID;VALUE=DATE:20260107\nDTSTART;VALUE=DATE:20260108\nDTEND;VALUE=DATE:20260110')
+        cancelled = vevent('RECURRENCE-ID;VALUE=DATE:20260109\nSTATUS:CANCELLED')
+        query = window('2026-01-05','2026-01-16')
+        base = self.expand(document(master),query)
+        values = self.expand(document(master,moved,cancelled),query)
+        self.assertEqual([e.start_wall for e in values], [date(2026,1,5),date(2026,1,8),date(2026,1,12),date(2026,1,14)])
+        override = next(e for e in values if e.start_wall == date(2026,1,8))
+        self.assertEqual(override.facts.span, AllDaySpan(date(2026,1,8),date(2026,1,10)))
+        self.assertEqual(override.facts.identity.original_start, date(2026,1,7))
+        self.assertEqual(override.facts.identity.event_id, base[1].facts.identity.event_id)
+
+    def test_weekly_byday_spring_gap_does_not_consume_count_and_fold_is_utc(self):
+        spring = document(timed('FREQ=WEEKLY;BYDAY=SU,MO;COUNT=3', '20260301T023000','20260301T033000'))
+        result = self.expand(spring, window('2026-03-01','2026-03-11'))
+        self.assertEqual([e.start_wall.day for e in result], [1,2,9])
+        fold = document(timed('FREQ=WEEKLY;BYDAY=SA,SU;COUNT=3', '20261031T013000','20261031T023000'))
+        query = QueryWindow(datetime(2026,11,1,5,tzinfo=timezone.utc),datetime(2026,11,1,6,15,tzinfo=timezone.utc))
+        result = self.expand(fold,query,ExpansionLimits(max_work=3))
+        self.assertEqual(len(result),1)
+        self.assertEqual(result[0].facts.identity.original_start,datetime(2026,11,1,5,30,tzinfo=timezone.utc))
+
+    def test_weekly_byday_zero_result_and_work_measure_periods_and_candidates(self):
+        import home_mcp_server.integrations.calendar.recurrence as recurrence
+
+        raw = document(timed('FREQ=WEEKLY;BYDAY=MO,WE,FR', '20260105T090000','20260105T100000'))
+        query = window('2026-01-06','2026-01-07')
+        original, visits = recurrence._weekly_period_starts, []
+
+        def measured(first, periods, interval):
+            for position in original(first, periods, interval):
+                visits.append(position)
+                if len(visits) > 1:
+                    raise AssertionError('zero-result rule exceeded one admitted week')
+                yield position
+
+        with patch.object(recurrence, '_weekly_period_starts', measured), \
+             patch.object(recurrence, '_weekly_position', wraps=recurrence._weekly_position) as candidates, \
+             patch('dateutil.rrule.rrulestr') as filtered_factory:
+            self.assertEqual(self.expand(raw,query,ExpansionLimits(max_work=4)), ())
+            self.assertEqual(candidates.call_count,3)
+            filtered_factory.assert_not_called()
+        self.assertEqual(len(visits),1)
+        with patch.object(recurrence, '_weekly_period_starts') as periods, \
+             patch.object(recurrence, '_weekly_position') as candidates:
+            with self.assertRaisesRegex(CalendarError,'work_budget'):
+                self.expand(raw,query,ExpansionLimits(max_work=3))
+            periods.assert_not_called()
+            candidates.assert_not_called()
+
+    def test_weekly_byday_invalid_start_ordinal_and_other_selectors_fail_before_iteration(self):
+        import home_mcp_server.integrations.calendar.recurrence as recurrence
+
+        cases = [('FREQ=WEEKLY;BYDAY=MO,WE,FR','20260106T090000','20260106T100000'),
+                 ('FREQ=WEEKLY;BYDAY=1MO','20260105T090000','20260105T100000'),
+                 ('FREQ=WEEKLY;BYDAY=MO,MO','20260105T090000','20260105T100000'),
+                 ('FREQ=WEEKLY;BYDAY=MO;BYMONTH=1','20260105T090000','20260105T100000'),
+                 ('FREQ=WEEKLY;BYDAY=MO;BYSETPOS=1','20260105T090000','20260105T100000'),
+                 ('FREQ=WEEKLY;BYDAY=MO;BYHOUR=9','20260105T090000','20260105T100000'),
+                 ('FREQ=DAILY;BYDAY=MO','20260105T090000','20260105T100000')]
+        for rule,start,end in cases:
+            with self.subTest(rule=rule), patch.object(recurrence,'_weekly_period_starts') as periods, \
+                 patch('dateutil.rrule.rrulestr') as factory:
+                with self.assertRaises(CalendarError):
+                    self.expand(document(timed(rule,start,end)),window('2026-01-01','2026-01-20'))
+                periods.assert_not_called()
+                factory.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

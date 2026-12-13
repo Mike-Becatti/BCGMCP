@@ -100,8 +100,9 @@ Unsupported custom zones, mixed date types and unknown privacy markers fail clos
 No attachment, TZURL or alarm is fetched/executed.
 
 `recurrence.py` uses dateutil2.9.0.post0 for a deliberately reduced dense subset:
-DAILY/WEEKLY/MONTHLY/YEARLY with INTERVAL/COUNT/UNTIL and WKST only. ALL BY*
-filtering selectors are rejected before library evaluation. MONTHLY anchors after
+DAILY/WEEKLY/MONTHLY/YEARLY with INTERVAL/COUNT/UNTIL and WKST. A separate bounded
+path supports WEEKLY nonordinal BYDAY below. Every other BY* selector is rejected
+before evaluation. MONTHLY anchors after
 day28 and YEARLY February29 anchors are also rejected because they can skip a
 period. This restriction replaces the incorrect earlier claim that finite UNTIL
 alone bounds no-result traversal: dateutil checks UNTIL only after finding a
@@ -119,6 +120,27 @@ Tests instrument the real pinned library to guard/measure period visits and veri
 impossible DAILY/MONTHLY and high-frequency rules never enter it. Production does
 not monkeypatch library internals or rely on workers/timeouts. High-frequency
 rules, ancient anchors, RANGE=THISANDFUTURE, EXRULE and RDATE periods fail explicitly.
+
+WEEKLY BYDAY accepts 1–7 unique nonordinal weekday tokens, with DTSTART's weekday
+required to match that list. A mismatched seed is explicitly unsupported instead
+of inventing COUNT semantics for an invalid pattern. Weeks align to WKST (default
+MO); INTERVAL advances complete aligned weeks. The first week may contain selected
+days before DTSTART: they are skipped without consuming COUNT. Only selected day
+offsets are constructed in a finite admitted week range; no BYDAY rule is sent to
+dateutil. Timed candidates keep the seed's wall clock and resolve to UTC before
+cutoff checks, gap instances do not consume COUNT, and fold instances use the
+first occurrence. Original COUNT is global from DTSTART, not reset by a query.
+
+For this BYDAY path, max_work reserves one unit per physical week plus one for
+every selected-day candidate check in those weeks, including pre-DTSTART,
+out-of-window and gap slots. Admission is conservative over the full requested
+anchor-to-cutoff range even if COUNT later finishes early. Actual loops cannot
+exceed that reservation; COUNT ends without visiting another candidate or week.
+Tests measure actual week/candidate visits for zero-result windows and COUNT
+stopping mid-week or at week-end, and rejection occurs before iteration if the
+reservation exceeds the limit. The dense path retains its one-unit-per-period
+work contract. Existing horizon, DATE, RID and output limits remain unchanged.
+
 Timed DURATION>=one day is rejected because the parser collapses PT24H/P1D and
 their different nominal-day semantics cannot safely be guessed. Subday durations
 and DTEND use elapsed time; all-day duration remains dates. Explicit gap times
@@ -136,7 +158,8 @@ exactly at query start is excluded. DATE generation and original RID remain inta
 
 ## Tested checkpoint
 
-65 explicit tests pass using the following command. Four fold/UTC-boundary tests
+74 explicit tests pass using the following command, including nine weekly BYDAY
+tests added to the previously reviewed65. Four fold/UTC-boundary tests
 were added for R-CAL3 after reproducing its failure before the fix. Two visibility regressions
 and three period-budget regressions were added after independent review; three
 older filtered-rule tests were adjusted to the newly documented rejected subset.
