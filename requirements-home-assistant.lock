@@ -1,0 +1,7 @@
+# Optional HA registry client; official PyPI universal wheel verified 2026-12-13.
+# Install only into an isolated project-local environment:
+# python -m pip install --require-hashes --only-binary=:all: -r requirements-home-assistant.lock
+# Python 3.10 selects no dependency; the HA registry must reject that interpreter
+# before optional imports, secret lookup, or network access. This marker is no guard.
+websockets==17.4 ; python_version >= "3.11" \
+    --hash=sha256:c6bd2c9781915592b209160d0f017d4c7c82ad53075e6b0c24d2a89299e7f9e9
