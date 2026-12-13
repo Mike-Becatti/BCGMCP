@@ -11,6 +11,7 @@ dependencies = [
   "cryptography==51.0.1",
   "cffi==2.1.1",
   "pycparser==2.23",
+  "tzdata==2026.6; sys_platform == 'win32'",
   "fastapi==0.167.0",
   "openai==2.54.0",
   "uvicorn[standard]==0.56.0",

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
@@ -50,6 +50,20 @@ from .helpers import HOUSEHOLD_ID, NOW, make_descriptor
 
 KEY = b"test-only-canonical-key-material-32-bytes-minimum"
 INGRESS_HASH = b"i" * 32
+
+
+@contextmanager
+def assert_authentication_denied(testcase: unittest.TestCase):
+    """The HTTP adapter returns 401; the dependency-free adapter denies too."""
+    try:
+        from fastapi import HTTPException
+    except ImportError:
+        with testcase.assertRaises(PermissionError):
+            yield
+    else:
+        with testcase.assertRaises(HTTPException) as raised:
+            yield
+        testcase.assertEqual(raised.exception.status_code, 401)
 
 
 @dataclass(frozen=True)
@@ -1241,7 +1255,7 @@ class FactoryTests(unittest.TestCase):
                 "home_mcp_server.security.factories._pwa_types",
                 return_value=pwa_types,
             ):
-                with self.assertRaises(PermissionError):
+                with assert_authentication_denied(self):
                     gateway.authenticate(request)
                 receipt = asyncio.run(
                     gateway.begin_login(
@@ -1332,7 +1346,7 @@ class FactoryTests(unittest.TestCase):
                     cookies={SESSION_COOKIE_NAME: login_session.token},
                     login="attacker@tailnet.test",
                 )
-                with self.assertRaises(PermissionError):
+                with assert_authentication_denied(self):
                     gateway.authenticate(forged_request)
                 secured = gateway.secure_catalog(
                     actor,
@@ -1385,7 +1399,7 @@ class FactoryTests(unittest.TestCase):
                     )
                 )
                 self.assertEqual(logout_response.delete_calls[0][0], (SESSION_COOKIE_NAME,))
-                with self.assertRaises(PermissionError):
+                with assert_authentication_denied(self):
                     gateway.authenticate(
                         make_request(
                             "/api/session",

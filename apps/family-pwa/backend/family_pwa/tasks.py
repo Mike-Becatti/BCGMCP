@@ -40,10 +40,15 @@ class TaskActions:
     def __init__(self, database: Database, mcp: Any, security: SecurityGateway) -> None:
         self.database, self.mcp, self.security = database, mcp, security
 
-    async def list(self, actor: Actor, connector: str, cursor: str | None = None) -> dict[str, Any]:
+    async def list(
+        self, actor: Actor, connector: str, cursor: str | None = None,
+        *, calendar_timezone: str | None = None,
+    ) -> dict[str, Any]:
         if connector not in {'todoist', 'trello'}:
             raise ValueError('Unknown task collection.')
         params = {'connector': connector, **({'cursor': cursor} if cursor else {})}
+        if connector == 'todoist' and calendar_timezone is not None:
+            params['calendar_timezone'] = calendar_timezone
         result = await self.mcp.task_request('home/tasks/list', params, actor.context_envelope)
         if result.get('schema_version') != 1 or not isinstance(result.get('items'), list):
             raise ValueError('Task collection is unavailable.')

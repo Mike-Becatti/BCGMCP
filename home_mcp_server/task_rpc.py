@@ -20,6 +20,7 @@ TASK_RPC_SCHEMAS: dict[str, dict[str, Any]] = {
         "connector": {"type": "string", "enum": ["todoist", "trello"]},
         "cursor": {"type": "string"},
         "label": {"type": "string"},
+        "calendar_timezone": {"type": "string"},
     }, ["connector"]),
     "home/tasks/options": _object({
         "tool_name": {"type": "string"},
@@ -61,6 +62,12 @@ class TaskBrokerLike(Protocol):
 
 
 def validate_rpc_identifiers(params: Mapping[str, Any]) -> None:
+    if "calendar_timezone" in params:
+        value = params["calendar_timezone"]
+        if (not value or len(value) > 128 or not value.isascii()
+            or any(not (char.isalnum() or char in "_+-/") for char in value)
+            or any(part in {"", ".", ".."} for part in value.split("/"))):
+            raise ValueError("Invalid calendar_timezone.")
     for key in ("tool_name", "target_id", "cursor", "label"):
         if key in params:
             value = params[key]

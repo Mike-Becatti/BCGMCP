@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
@@ -318,8 +318,15 @@ def create_app(
         ]}
 
     @app.get('/api/tasks')
-    async def task_list(connector: str, cursor: str | None = None, actor: Actor = Depends(current_actor)) -> dict[str, Any]:
-        return await task_service(connector=connector).list(actor, connector, cursor)
+    async def task_list(
+        connector: str,
+        cursor: str | None = None,
+        calendar_timezone: str | None = Query(default=None, max_length=128),
+        actor: Actor = Depends(current_actor),
+    ) -> dict[str, Any]:
+        return await task_service(connector=connector).list(
+            actor, connector, cursor, calendar_timezone=calendar_timezone,
+        )
 
     @app.get('/api/tasks/options')
     async def task_options(tool_name: str, target_id: str | None = None, actor: Actor = Depends(current_actor)) -> dict[str, Any]:

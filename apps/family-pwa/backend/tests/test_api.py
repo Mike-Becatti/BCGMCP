@@ -2,6 +2,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
@@ -100,7 +101,7 @@ class ProductionIngressSecurityGateway(SessionSecurityGateway):
         return SimpleNamespace(tailscale_subject="user:synthetic")
 
 
-def build_client(tmp_path, *, environment="test", security_type=SessionSecurityGateway):
+def build_client(tmp_path, *, environment="test", security_type=SessionSecurityGateway, mcp=None, model=None):
     users = tmp_path / "users.json"
     users.write_text(
         json.dumps(
@@ -137,8 +138,8 @@ def build_client(tmp_path, *, environment="test", security_type=SessionSecurityG
         settings,
         database=Database(tmp_path / "app.sqlite3"),
         security=session_security,
-        mcp=FakeMcp(),
-        model=FakeModel(),
+        mcp=mcp or FakeMcp(),
+        model=model or FakeModel(),
     )
     return TestClient(app, base_url="https://testserver")
 
@@ -160,6 +161,76 @@ def login(client):
     assert "HttpOnly" in response.headers["set-cookie"]
     assert "Secure" in response.headers["set-cookie"]
     assert "SameSite=strict" in response.headers["set-cookie"]
+
+
+class TaskListPeer(FakeMcp):
+    def __init__(self, result):
+        self.result, self.requests = result, []
+
+    async def task_request(self, method, arguments, context_envelope):
+        assert isinstance(context_envelope, str) and context_envelope
+        self.requests.append((method, arguments))
+        return self.result
+
+
+class NoReadModel:
+    async def respond(self, **kwargs):
+        raise AssertionError("Direct task browsing must not call the model")
+
+
+@pytest.mark.parametrize("state", ["completed", "not_completed", "unknown"])
+def test_task_today_read_preserves_canonical_evidence_and_only_forwards_zone(tmp_path, state):
+    today = {
+        "date": "2026-12-12", "timezone": "America/New_York", "state": state,
+        "as_of": "2026-12-12T18:00:00Z",
+        "completed_at": "2026-12-12T17:00:00Z" if state == "completed" else None,
+        "reason": "history_unavailable" if state == "unknown" else None,
+    }
+    result = {"schema_version": 1, "items": [{
+        "id": "opaque-routine", "complete": False,
+        "due": {"date": "2026-12-13", "datetime": None, "display": "Tomorrow", "recurring": True},
+        "today": today, "can_complete_today": False,
+    }], "next_cursor": None}
+    peer = TaskListPeer(result)
+    with build_client(tmp_path, mcp=peer, model=NoReadModel()) as client:
+        login(client)
+        response = client.get("/api/tasks", params={
+            "connector": "todoist", "cursor": "opaque-next-page",
+            "calendar_timezone": "America/New_York",
+            "date": "1999-01-01", "principal_id": "caller-cannot-select-identity",
+        })
+    assert response.status_code == 200
+    assert response.json() == result
+    assert peer.requests == [("home/tasks/list", {
+        "connector": "todoist", "cursor": "opaque-next-page",
+        "calendar_timezone": "America/New_York",
+    })]
+
+
+@pytest.mark.parametrize("connector,zone", [("todoist", None), ("trello", "America/New_York")])
+def test_task_calendar_is_optional_and_does_not_change_other_connector(tmp_path, connector, zone):
+    result = {"schema_version": 1, "items": [{"id": "opaque-task", "today": None, "can_complete_today": False}], "next_cursor": None}
+    peer = TaskListPeer(result)
+    with build_client(tmp_path, mcp=peer, model=NoReadModel()) as client:
+        login(client)
+        response = client.get("/api/tasks", params={
+            "connector": connector, **({"calendar_timezone": zone} if zone is not None else {}),
+        })
+    assert response.status_code == 200
+    assert response.json() == result
+    assert peer.requests == [("home/tasks/list", {"connector": connector})]
+
+
+def test_task_calendar_still_requires_session_and_bounds_query_before_rpc(tmp_path):
+    peer = TaskListPeer({"schema_version": 1, "items": []})
+    with build_client(tmp_path, mcp=peer, model=NoReadModel()) as client:
+        params = {"connector": "todoist", "calendar_timezone": "America/New_York"}
+        assert client.get("/api/tasks", params=params).status_code == 401
+        assert peer.requests == []
+        login(client)
+        params["calendar_timezone"] = "a" * 129
+        assert client.get("/api/tasks", params=params).status_code == 422
+        assert peer.requests == []
 
 
 def test_identity_and_csrf_are_required(tmp_path):

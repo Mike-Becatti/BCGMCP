@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+import math
 from typing import Any, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -167,6 +169,47 @@ class TodoistError(Exception):
     pass
 
 
+def _activity_utc(value: datetime) -> datetime:
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+        raise TodoistError("todoist.invalid_activity_time")
+    return value.astimezone(timezone.utc)
+
+
+@dataclass(frozen=True, slots=True)
+class TodoistActivityEventFacts:
+    task_id: str
+    project_id: str
+    event_type: str
+    occurred_at_utc: datetime
+    event_id: int | None = None
+
+    def __post_init__(self):
+        _todoist_id(self.task_id, "task_id")
+        _todoist_id(self.project_id, "project_id")
+        if self.event_type not in ("completed", "uncompleted") or (
+                self.event_id is not None and (type(self.event_id) is not int or self.event_id < 0)):
+            raise TodoistError("todoist.invalid_activity_event")
+        object.__setattr__(self, "occurred_at_utc", _activity_utc(self.occurred_at_utc))
+
+
+@dataclass(frozen=True, slots=True)
+class TodoistActivityPageFacts:
+    events: tuple[TodoistActivityEventFacts, ...]
+    next_cursor: str | None
+
+    def __post_init__(self):
+        if any(not isinstance(event, TodoistActivityEventFacts) for event in self.events):
+            raise TodoistError("todoist.invalid_activity_page")
+        _activity_cursor(self.next_cursor)
+        object.__setattr__(self, "events", tuple(self.events))
+
+
+def _activity_cursor(value):
+    if value is not None and (not isinstance(value, str) or len(value) > 4096
+            or re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", value) is None):
+        raise TodoistError("todoist.invalid_activity_cursor")
+
+
 @dataclass(frozen=True)
 class TodoistSettings:
     token: str = field(repr=False)
@@ -218,6 +261,59 @@ class TodoistClient:
     @property
     def write_enabled(self) -> bool:
         return self._settings.access == "read-write"
+
+    @property
+    def project_id(self) -> str:
+        return self._settings.project_id
+
+    def read_task_activity_page(self, task_id: str, *, start_utc: datetime, end_utc: datetime,
+                               cursor: str | None = None, limit: int = 200,
+                               timeout_seconds: float = 2.0) -> TodoistActivityPageFacts:
+        """Exactly one GET, after caller's current-project/task authorization.
+
+        No implicit project/task reads. Timeout bounds socket operations, not the
+        total wall time of a slow response. Provider bodies never leave this parser.
+        """
+        _todoist_id(task_id, "task_id")
+        start, end = _activity_utc(start_utc), _activity_utc(end_utc)
+        _activity_cursor(cursor)
+        if (start >= end or (end - start).total_seconds() > 26 * 3600
+                or type(limit) is not int or not 1 <= limit <= 200
+                or isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float))
+                or not math.isfinite(timeout_seconds) or not 0 < timeout_seconds <= 2):
+            raise TodoistError("todoist.invalid_activity_query")
+        query = [("object_type", "item"), ("object_id", task_id),
+            ("parent_project_id", self._settings.project_id),
+            ("object_event_types", "item:completed"), ("object_event_types", "item:uncompleted"),
+            ("include_parent_object", "false"), ("include_child_objects", "false"),
+            ("annotate_notes", "false"), ("annotate_parents", "false"),
+            ("date_from", start.isoformat()), ("date_to", end.isoformat()), ("limit", str(limit))]
+        if cursor is not None:
+            query.append(("cursor", cursor))
+        bounded = TodoistClient(replace(self._settings, access="read-only", timeout_seconds=timeout_seconds))
+        try:
+            page = bounded._request("GET", "/activities", query=query)
+        except Exception:
+            raise TodoistError("todoist.activity_unavailable") from None
+        try:
+            if (not isinstance(page, dict) or not isinstance(page.get("results"), list)
+                    or "next_cursor" not in page or len(page["results"]) > limit):
+                raise TodoistError("todoist.invalid_activity_page")
+            events = []
+            for value in page["results"]:
+                if (not isinstance(value, dict) or value.get("object_type") != "item"
+                        or value.get("object_id") != task_id
+                        or value.get("parent_project_id") != self._settings.project_id
+                        or not isinstance(value.get("event_date"), str)):
+                    raise TodoistError("todoist.invalid_activity_scope")
+                occurred = _activity_utc(datetime.fromisoformat(value["event_date"].replace("Z", "+00:00")))
+                if not start <= occurred < end:
+                    raise TodoistError("todoist.invalid_activity_window")
+                events.append(TodoistActivityEventFacts(task_id, self._settings.project_id,
+                    value.get("event_type"), occurred, value.get("id")))
+            return TodoistActivityPageFacts(tuple(events), page["next_cursor"])
+        except Exception:
+            raise TodoistError("todoist.invalid_activity_response") from None
 
     def read_task_facts(self, task_id: str) -> dict[str, Any]:
         return self._assert_task_in_project(task_id)
@@ -380,7 +476,7 @@ class TodoistClient:
         self,
         method: str,
         path: str,
-        query: dict[str, str] | None = None,
+        query: dict[str, str] | list[tuple[str, str]] | None = None,
         payload: dict[str, Any] | None = None,
     ) -> Any:
         url = f"{TODOIST_API_URL}{path}"

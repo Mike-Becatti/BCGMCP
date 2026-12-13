@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, TYPE_CHECKING
 import secrets
 
-from .integrations.tasks.domain import TaskDomainAdapter, TaskMutationOutcome
+from .integrations.tasks.domain import TaskDomainAdapter, TaskDomainError, TaskMutationOutcome
 from .security import Action, AuthorizedToolCall, RequestContext, ResourceRef, ToolAuthorizationResult
 from .security.mutation_plans import CanonicalPreparedMutation, CreatedResourceReceipt
 from .security.proposals import MutationState, ProposalError, canonical_arguments
@@ -20,6 +20,14 @@ if TYPE_CHECKING:
 
 
 AdapterFactory = Callable[[RequestContext, Any], TaskDomainAdapter]
+
+
+class _RoutineHistoryDiscard(Exception):
+    """Only an explicit current-item disposition, never a context/audit error."""
+
+    def __init__(self, *, hidden: bool):
+        self.hidden = hidden
+        super().__init__("Routine classification changed.")
 
 
 class FamilyTaskBroker:
@@ -70,19 +78,87 @@ class FamilyTaskBroker:
         raise RpcError(-32603, "Task operation is unavailable.")
 
     @staticmethod
-    def _page_binding(context, params):
+    def _page_binding(context, params, window=None):
         return (context.startup_profile, context.household_id, context.principal_id,
                 context.principal_type, context.membership_id, context.role,
                 context.session_id, context.client_id, context.device_id,
                 context.session_version, context.membership_session_version, context.policy_version,
-                params["connector"], params.get("label"))
+                params["connector"], params.get("label"),
+                None if window is None else (window.timezone_name, window.local_date,
+                                             window.start_utc, window.end_utc))
+
+    @staticmethod
+    def _routine_window(params, now):
+        if params["connector"] != "todoist" or "calendar_timezone" not in params:
+            return None
+        from .integrations.tasks.routine_completion import RoutineCalendarError, make_routine_day_window
+        try:
+            return make_routine_day_window(now=now, timezone_name=params["calendar_timezone"])
+        except RoutineCalendarError as exc:
+            if exc.reason_code == "calendar_timezone_unavailable":
+                raise RpcError(-32603, "Calendar timezone data is unavailable.") from exc
+            raise RpcError(-32602, "Invalid calendar_timezone.") from exc
+
+    def _authorize_view(self, context, binding, resource):
+        decision = self.runtime.security.kernel.batch_authorize(
+            context, binding.descriptor.tool_name, (resource,), self.clock()
+        )[0]
+        call = AuthorizedToolCall(context, binding.descriptor, resource, {}, decision) if decision.allowed else None
+        self.runtime.security.audit.record_authorization(
+            context, binding.descriptor.tool_name, ToolAuthorizationResult(decision, call), now=self.clock()
+        )
+        return decision.allowed
+
+    def _check_routine_window(self, window):
+        fresh = self._routine_window({"connector": "todoist", "calendar_timezone": window.timezone_name}, self.clock())
+        if (fresh.local_date, fresh.start_utc, fresh.end_utc) != (window.local_date, window.start_utc, window.end_utc):
+            raise RpcError(-32602, "Routine calendar changed. Refresh routines.")
+
+    @staticmethod
+    def _current_routine(adapter, binding, identity):
+        try:
+            return adapter.get_target(binding.descriptor.tool_name, identity)
+        except TaskDomainError as exc:
+            if str(exc) in {"tasks.classification_unknown", "tasks.collateral_effect_denied",
+                            "tasks.assignment_divergence"}:
+                return None
+            raise
+
+    @staticmethod
+    def _today_projection(window, evidence, *, changed=False):
+        from .integrations.tasks.routine_completion import RoutineDayEvidence
+        if not isinstance(evidence, RoutineDayEvidence) or evidence.window != window:
+            raise ValueError("Invalid routine day evidence.")
+        return {
+            "date": window.local_date.isoformat(), "timezone": window.timezone_name,
+            "state": "unknown" if changed else evidence.state,
+            "as_of": window.observed_at_utc.isoformat(),
+            "completed_at": None if changed or evidence.completed_at_utc is None
+                else evidence.completed_at_utc.isoformat(),
+            "reason": "resource_changed" if changed else evidence.reason_code,
+        }
+
+    @staticmethod
+    def _due_today(view, window):
+        from datetime import date
+        from zoneinfo import ZoneInfo
+        due = view["due"]
+        if due is None:
+            return False
+        if due["datetime"] is not None:
+            value = datetime.fromisoformat(due["datetime"].replace("Z", "+00:00"))
+            return value.astimezone(ZoneInfo(window.timezone_name)).date() <= window.local_date
+        if due["date"] is not None:
+            return date.fromisoformat(due["date"]) <= window.local_date
+        return False
 
     def _list(self, context, params, now):
         names = {"todoist": "todoist_list_daily_routines", "trello": "trello_list_home_cards"}
         binding = self.runtime.bindings.get(names[params["connector"]])
         if binding is None or binding.descriptor.action is not Action.VIEW:
             raise RpcError(-32602, "Task connector is unavailable.")
-        page_binding = self._page_binding(context, params)
+        window = self._routine_window(params, now)
+        page_binding = self._page_binding(context, params, window)
         self._pages = {key: value for key, value in self._pages.items() if value[0] > now}
         cursor = params.get("cursor")
         pending = None
@@ -116,14 +192,7 @@ class FamilyTaskBroker:
                 seen_ids.add(resource.resource_id)
                 if selected is not None and resource.resource_id not in selected:
                     continue
-                decision = self.runtime.security.kernel.batch_authorize(
-                    context, binding.descriptor.tool_name, (resource,), self.clock()
-                )[0]
-                call = AuthorizedToolCall(context, binding.descriptor, resource, {}, decision) if decision.allowed else None
-                self.runtime.security.audit.record_authorization(
-                    context, binding.descriptor.tool_name, ToolAuthorizationResult(decision, call), now=self.clock()
-                )
-                if decision.allowed:
+                if self._authorize_view(context, binding, resource):
                     authorized[resource.resource_id] = (resource, facts)
             if page.next_cursor is None:
                 break
@@ -136,15 +205,86 @@ class FamilyTaskBroker:
         identities = list(authorized) if pending is None else [key for key in pending if key in authorized]
         views = []
         if identities:
+            evidence = {}
+            hidden = set()
+            if window is not None:
+                from .integrations.tasks.routine_completion import RoutineHistoryReadBudget, reduce_today_activity
+                budget = RoutineHistoryReadBudget()
+                for identity in identities[:100]:
+                    resource, facts = authorized[identity]
+
+                    def before_history_read(supplied, *, expected=facts, target=identity):
+                        if supplied is not expected:
+                            raise ValueError("Routine history target changed.")
+                        self._refresh_collection(context, binding, {}, adapter)
+                        self._check_routine_window(window)
+                        current_facts = self._current_routine(adapter, binding, target)
+                        # Provider IO can revoke a session or advance the day.
+                        # Check durable context even when the target disappeared.
+                        self._refresh_collection(context, binding, {}, adapter)
+                        if current_facts is None:
+                            raise _RoutineHistoryDiscard(hidden=True)
+                        actual = self._actual_resource(context, binding, current_facts.primary, adapter.directory.collection_id)
+                        if actual.resource_id != target:
+                            raise ValueError("Routine identity changed.")
+                        if not self._authorize_view(context, binding, actual):
+                            raise _RoutineHistoryDiscard(hidden=True)
+                        self._check_routine_window(window)
+                        if current_facts.primary != expected.primary:
+                            raise _RoutineHistoryDiscard(hidden=False)
+
+                    try:
+                        item = adapter.read_today_status(facts, window=window, budget=budget,
+                                                        before_history_read=before_history_read)
+                    except _RoutineHistoryDiscard as exc:
+                        if exc.hidden:
+                            hidden.add(identity)
+                        item = reduce_today_activity(identity, window, (), exhausted=False,
+                                                     failure_reason="resource_changed")
+                    if item.task_id != identity:
+                        raise ValueError("Routine history identity changed.")
+                    evidence[identity] = item
             metadata = self._list_metadata(context, binding, adapter)
+            current = authorized
+            if window is not None:
+                # The final selected-target reads follow ALL history/options IO.
+                # They never authorize history themselves or reuse cached facts.
+                current = {}
+                self._refresh_collection(context, binding, {}, adapter)
+                for identity in identities[:100]:
+                    if identity in hidden:
+                        continue
+                    facts = self._current_routine(adapter, binding, identity)
+                    if facts is None:
+                        continue
+                    resource = self._actual_resource(context, binding, facts.primary, adapter.directory.collection_id)
+                    if resource.resource_id != identity:
+                        raise ValueError("Routine identity changed.")
+                    current[identity] = (resource, facts)
+                self._refresh_collection(context, binding, {}, adapter)
+                self._check_routine_window(window)
             for identity in identities[:100]:
-                resource, facts = authorized[identity]
+                if identity not in current:
+                    continue
+                resource, facts = current[identity]
+                if window is not None and not self._authorize_view(context, binding, resource):
+                    continue
+                today = None
+                if window is not None:
+                    today = self._today_projection(window, evidence[identity],
+                        changed=facts.primary != authorized[identity][1].primary)
                 view = task_view(
                     context, resource, adapter.project_authorized(facts),
                     provider=binding.descriptor.connector_audience,
                     revision=facts.revision_digest,
                     allowed_operations=self._allowed_operations(context, resource),
+                    today=today,
                 )
+                if window is not None:
+                    view["can_complete_today"] = (
+                        today["state"] == "not_completed" and self._due_today(view, window)
+                        and "todoist_complete_daily_routine" in view["allowed_operations"]
+                    )
                 view["assignees"] = [option for option in metadata["assignees"]
                     if option["id"] in facts.primary.person_label_ids or (
                         facts.primary.member_ids and facts.primary.owner_principal_id is not None
@@ -152,6 +292,11 @@ class FamilyTaskBroker:
                 view["column"] = next((option for option in metadata["destinations"]
                                        if option["id"] == facts.source_list_id), None)
                 views.append(view)
+            if window is not None:
+                # Catch revocation/expiry during local item authorization/audit;
+                # no further provider IO follows this durable publication gate.
+                self._refresh_collection(context, binding, {}, adapter)
+                self._check_routine_window(window)
         remaining = tuple(identities[100:])
         next_cursor = None
         if remaining:

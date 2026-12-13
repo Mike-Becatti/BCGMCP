@@ -1,6 +1,8 @@
 # Family prepared-mutation crypto closure; PyPI release metadata verified 2026-12-12.
 # Install only into a project-local environment:
 # python -m pip install --require-hashes --only-binary=:all: -r requirements-family-security.lock
+tzdata==2026.6 ; sys_platform == "win32" \
+    --hash=sha256:0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec
 cryptography==51.0.1 \
     --hash=sha256:bd30acaa76c9f3a0037cb2a9250558bf207b98b9fc97dc1322654986f8a789c2 \
     --hash=sha256:ebbced27e4707c8871ba65533b3375a2686592f14a5e928d8006ecce8d548c95 \

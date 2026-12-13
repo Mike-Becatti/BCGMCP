@@ -1,11 +1,16 @@
 export type Schema = { type?: string; enum?: unknown[]; anyOf?: Schema[]; properties?: Record<string, Schema>; required?: string[]; additionalProperties?: boolean; minimum?: number; maximum?: number; description?: string };
 export type Option = { id: string; label: string };
+export type RoutineToday = {
+  date: string; timezone: string; state: 'completed' | 'not_completed' | 'unknown'; as_of: string; completed_at: string | null;
+  reason: null | 'budget_exhausted' | 'history_unavailable' | 'incomplete_history' | 'invalid_history' | 'reversal' | 'resource_changed';
+};
 export type Task = {
   id: string; provider: string; kind: 'task' | 'card'; revision: string; title: string; description: string; complete: boolean;
   due: null | { date: string | null; datetime: string | null; display: string; recurring: boolean };
   visibility: 'private' | 'household'; owned_by_me: boolean; assignees: Option[]; column: Option | null;
   checklists: { id: string; title: string; items: { id: string; title: string; complete: boolean }[] }[];
   allowed_operations: string[];
+  today?: RoutineToday | null; can_complete_today?: boolean;
 };
 export type Operation = { tool_name: string; label: string; input_schema: Schema };
 export type Options = { schema_version: 1; assignees: Option[]; destinations: Option[]; operations: Operation[] };

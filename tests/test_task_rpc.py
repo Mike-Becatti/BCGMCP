@@ -64,6 +64,27 @@ class TaskRpcTests(unittest.TestCase):
         self.assertEqual(result["error"]["code"], -32603)
         self.assertEqual(fixture.calls, [])
 
+    def test_calendar_timezone_is_bounded_and_context_verified(self):
+        for zone in ("../UTC", "/UTC", "America//New_York", "UTC\n", " UTC", "x" * 129, 5, None):
+            with self.subTest(zone=zone):
+                fixture, broker = self.fixture()
+                result = fixture.request("home/tasks/list", {
+                    "connector": "todoist", "calendar_timezone": zone, **fixture.meta(),
+                })
+                self.assertEqual(result["error"]["code"], -32602)
+                self.assertEqual(broker.calls, [])
+        fixture, broker = self.fixture()
+        response = fixture.request("home/tasks/list", {
+            "connector": "todoist", "calendar_timezone": "America/New_York", **fixture.meta(),
+        })
+        self.assertIn("result", response)
+        self.assertEqual(broker.calls[0][2]["calendar_timezone"], "America/New_York")
+        fixture, broker = self.fixture()
+        self.assertIn("error", fixture.request("home/tasks/list", {
+            "connector": "todoist", "calendar_timezone": "UTC",
+        }))
+        self.assertEqual(broker.calls, [])
+
     def test_rpc_methods_are_not_model_visible_tools(self):
         fixture, _ = self.fixture()
         tools = fixture.request("tools/list", fixture.meta())["result"]["tools"]

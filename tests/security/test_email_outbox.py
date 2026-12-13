@@ -46,7 +46,7 @@ from home_mcp_server.security.ingress import (
 )
 from home_mcp_server.security.sqlite_store import SqliteSecurityStore
 
-from .test_durable_security import KEY, make_config, make_store
+from .test_durable_security import KEY, assert_authentication_denied, make_config, make_store
 
 
 DELIVERY_KEY = b"delivery-domain-test-key-000000000000000000000000"
@@ -506,7 +506,7 @@ class EmailOutboxTests(unittest.TestCase):
             )
             code = str(provider.calls[0]["code"])
 
-            with self.assertRaises(PermissionError):
+            with assert_authentication_denied(self):
                 asyncio.run(
                     gateway.complete_login(
                         request(
@@ -517,7 +517,7 @@ class EmailOutboxTests(unittest.TestCase):
                         code,
                     )
                 )
-            with self.assertRaises(PermissionError):
+            with assert_authentication_denied(self):
                 asyncio.run(
                     gateway.complete_login(
                         request(
@@ -537,7 +537,7 @@ class EmailOutboxTests(unittest.TestCase):
                     code,
                 )
             )
-            with self.assertRaises(PermissionError):
+            with assert_authentication_denied(self):
                 gateway.authenticate(
                     request(
                         method="GET",
@@ -546,7 +546,7 @@ class EmailOutboxTests(unittest.TestCase):
                         include_assertion=False,
                     )
                 )
-            with self.assertRaises(PermissionError):
+            with assert_authentication_denied(self):
                 gateway.authenticate(
                     request(
                         method="GET",

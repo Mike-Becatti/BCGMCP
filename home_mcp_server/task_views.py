@@ -15,6 +15,8 @@ def task_view(
     provider: str,
     revision: str,
     allowed_operations: list[str],
+    today: Mapping[str, Any] | None = None,
+    can_complete_today: bool = False,
 ) -> dict[str, Any]:
     if provider not in {"todoist", "trello"} or projection.get("id") != resource.resource_id:
         raise ValueError("Task projection identity is invalid.")
@@ -52,7 +54,7 @@ def task_view(
             "date": raw_date, "datetime": raw_datetime, "display": display,
             "recurring": isinstance(due, Mapping) and due.get("is_recurring") is True,
         }
-    return {
+    view = {
         "id": resource.resource_id, "provider": provider,
         "kind": "task" if provider == "todoist" else "card",
         "revision": revision, "title": title, "description": description,
@@ -62,3 +64,40 @@ def task_view(
         "assignees": [], "column": None, "checklists": checklists,
         "allowed_operations": allowed_operations,
     }
+    if provider == "todoist":
+        view["today"] = _today_view(today) if today is not None else None
+        view["can_complete_today"] = (
+            can_complete_today is True and view["today"] is not None
+            and view["today"]["state"] == "not_completed"
+            and "todoist_complete_daily_routine" in allowed_operations
+        )
+    return view
+
+
+def _today_view(value: Mapping[str, Any]) -> dict[str, Any]:
+    """Only day evidence metadata crosses the public display boundary."""
+    fields = {"date", "timezone", "state", "as_of", "completed_at", "reason"}
+    if not isinstance(value, Mapping) or set(value) != fields:
+        raise ValueError("Routine day projection is invalid.")
+    date.fromisoformat(value["date"])
+    if not isinstance(value["timezone"], str) or not value["timezone"]:
+        raise ValueError("Routine day timezone is invalid.")
+    if value["state"] not in {"completed", "not_completed", "unknown"}:
+        raise ValueError("Routine day state is invalid.")
+    reasons = {None, "budget_exhausted", "history_unavailable", "incomplete_history",
+               "invalid_history", "reversal", "resource_changed"}
+    if value["reason"] not in reasons:
+        raise ValueError("Routine day reason is invalid.")
+    for field in ("as_of", "completed_at"):
+        timestamp = value[field]
+        if timestamp is None and field == "completed_at":
+            continue
+        if not isinstance(timestamp, str):
+            raise ValueError("Routine day timestamp is invalid.")
+        parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        if parsed.tzinfo is None or parsed.utcoffset().total_seconds() != 0:
+            raise ValueError("Routine day timestamp must be UTC.")
+    if ((value["state"] == "completed") != (value["completed_at"] is not None)
+        or (value["state"] == "unknown") != (value["reason"] is not None)):
+        raise ValueError("Routine day evidence is inconsistent.")
+    return {key: value[key] for key in fields}

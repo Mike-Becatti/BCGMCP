@@ -317,7 +317,7 @@ def canonical_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME_MCP_TODOIST_ACCESS", "read-write")
     monkeypatch.setenv(
         "PYTHONPATH",
-        str(REPOSITORY_ROOT) + ";" + str(REPOSITORY_ROOT / "apps/family-pwa/backend"),
+        os.pathsep.join((str(REPOSITORY_ROOT), str(REPOSITORY_ROOT / "apps/family-pwa/backend"))),
     )
     try:
         yield replace(

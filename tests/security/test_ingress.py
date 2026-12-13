@@ -170,7 +170,11 @@ class TrustedIngressTests(unittest.TestCase):
                 expected_host="family.example:443",
                 now=NOW,
             )
-        forged = assertion[:-1] + ("A" if assertion[-1] != "A" else "B")
+        prefix, signature = assertion.rsplit(".", 1)
+        original_mac = base64.urlsafe_b64decode(signature + "=")
+        forged_mac = bytes([original_mac[0] ^ 1]) + original_mac[1:]
+        self.assertNotEqual(forged_mac, original_mac)
+        forged = prefix + "." + base64.urlsafe_b64encode(forged_mac).rstrip(b"=").decode("ascii")
         with self.assertRaisesRegex(IngressAssertionError, "invalid"):
             selected.verify(
                 forged,

@@ -13,8 +13,12 @@ from uuid import UUID
 from ...security.connector_directory import ConnectorResourceDirectory
 from ...security.models import RequestContext, SharingScope, freeze_json
 from ...security.mutation_plans import CreatedResourceReceipt
-from ...todoist import TodoistClient
+from ...todoist import TodoistClient, TodoistError, TodoistActivityPageFacts
 from ...trello import TrelloReadClient
+from .routine_completion import (
+    RoutineDayWindow, RoutineDayEvidence, RoutineHistoryReadBudget, RoutineHistoryError,
+    reduce_today_activity,
+)
 
 
 class TaskDomainError(ValueError):
@@ -232,6 +236,75 @@ class TaskDomainAdapter:
         if tool_name == "todoist_list_daily_routines":
             return self.resolve_target(tool_name, {"task_id": target_id})
         raise TaskDomainError("tasks.view_tool_required")
+
+    def read_today_status(self, facts: TaskTargetFacts, *, window: RoutineDayWindow,
+                          budget: RoutineHistoryReadBudget,
+                          before_history_read: Callable[[TaskTargetFacts], None]) -> RoutineDayEvidence:
+        """Core gates each page; authorization/audit failures must propagate."""
+        if not callable(before_history_read) or inspect.iscoroutinefunction(before_history_read):
+            raise TaskDomainError("tasks.history_authorization_required")
+        if not isinstance(facts, TaskTargetFacts) or not isinstance(window, RoutineDayWindow) or not isinstance(budget, RoutineHistoryReadBudget):
+            raise TaskDomainError("tasks.invalid_today_target")
+        identifier = _identifier(facts.primary.resource_id)
+
+        def unknown(reason):
+            return reduce_today_activity(identifier, window, (), exhausted=False, failure_reason=reason)
+
+        try:
+            task = facts.state["facts"]["task"]
+            labels = facts.provider_labels
+            if (self.todoist is None or self.directory.connector_audience != "todoist"
+                    or facts.primary.provider != "todoist" or facts.primary.resource_type != "todoist.task"
+                    or facts.primary.collection_id != self.directory.collection_id
+                    or self.todoist.project_id != self.directory.collection_id
+                    or facts.primary.sharing is not SharingScope.PRIVATE
+                    or not isinstance(facts.primary.owner_principal_id, UUID)
+                    or task.get("id") != identifier or task.get("project_id") != self.directory.collection_id
+                    or task.get("parent_id") is not None or task.get("is_completed") is True or task.get("checked") is True
+                    or len(labels) != 1 or facts.primary.person_label_ids != (labels[0].label_id,)
+                    or self.directory.person_by_label_id.get(labels[0].label_id) != facts.primary.owner_principal_id
+                    or _plain(task.get("labels")) != [labels[0].exact_name]
+                    or self.canonical_digest(_plain(facts.state)) != facts.revision_digest):
+                return unknown("resource_changed")
+        except Exception:
+            return unknown("resource_changed")
+        if window.query_end_utc <= window.start_utc:
+            return unknown("incomplete_history")
+        events, cursor, seen = [], None, set()
+        while True:
+            try:
+                budget.claim_page(identifier)
+            except RoutineHistoryError as exc:
+                return unknown(exc.reason_code)
+            # Intentionally OUTSIDE every provider/budget catch-to-Unknown block.
+            authorized = before_history_read(facts)
+            if authorized is not None:
+                if inspect.iscoroutine(authorized):
+                    authorized.close()
+                raise TaskDomainError("tasks.invalid_history_authorization_callback")
+            try:
+                timeout = budget.remaining_timeout()
+                page = self.todoist.read_task_activity_page(identifier, start_utc=window.start_utc,
+                    end_utc=window.query_end_utc, cursor=cursor, limit=budget.limits.page_size,
+                    timeout_seconds=timeout)
+                # An elapsed read cannot authorize further IO or a definite status.
+                budget.remaining_timeout()
+            except RoutineHistoryError as exc:
+                return unknown(exc.reason_code)
+            except TodoistError as exc:
+                return unknown("invalid_history" if str(exc).startswith("todoist.invalid_activity") else "history_unavailable")
+            except Exception:
+                return unknown("history_unavailable")
+            if not isinstance(page, TodoistActivityPageFacts) or any(
+                    event.task_id != identifier or event.project_id != self.directory.collection_id for event in page.events):
+                return unknown("invalid_history")
+            events.extend(page.events)
+            if page.next_cursor is None:
+                return reduce_today_activity(identifier, window, tuple(events), exhausted=True)
+            if page.next_cursor in seen:
+                return unknown("invalid_history")
+            seen.add(page.next_cursor)
+            cursor = page.next_cursor
 
     def list_targets(self, *, cursor: str | None = None, label: str | None = None) -> TaskTargetPage:
         # This cursor never crosses the wire without Core's principal/filter binding.
@@ -762,6 +835,16 @@ class TaskDomainAdapter:
             changes["To column"] = raw["destination_list"].get("name", "")
         if tool_name == "todoist_complete_daily_routine":
             changes["Completion"] = "Advance to next occurrence" if (raw["task"].get("due") or {}).get("is_recurring") else "Complete task"
+            due = raw["task"].get("due")
+            if isinstance(due, Mapping) and due.get("is_recurring") is True:
+                value = due.get("date")
+                if isinstance(value, str) and len(value) == 10:
+                    from datetime import date
+                    try:
+                        if date.fromisoformat(value).isoformat() == value:
+                            changes["Occurrence due"] = value
+                    except ValueError:
+                        pass
         return {"schema_version": 1, "summary": _PREVIEW_TITLES[tool_name], "changes": changes}
 
     def revalidate(self, prepared):
