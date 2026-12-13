@@ -217,6 +217,35 @@ class ProtectedReadSpecRegistry:
     def __repr__(self):
         return 'ProtectedReadSpecRegistry(<protected>)'
 
+    def _read_current_locked(self) -> dict:
+        raw = _read_linux_file(self._path)
+        generation, specs = _document(raw)
+        digest = hashlib.sha256(raw).digest()
+        if generation < self._generation or generation == self._generation and digest != self._digest:
+            raise SourceRegistryError('source_registry.generation_changed')
+        self._generation, self._digest = generation, digest
+        return specs
+
+    def enumerate_specs_current(self, household_id: UUID, connector_audience: str,
+                                *, now: datetime) -> tuple[ReadSpec, ...]:
+        """Bounded current maximum-scope metadata, NOT source authorization."""
+        try:
+            if type(now) is not datetime:
+                raise ValueError
+            require_aware(now, 'now')
+            if (type(household_id) is not UUID or not household_id.int
+                    or type(connector_audience) is not str
+                    or connector_audience not in {'calendar', 'home_assistant'}):
+                raise ValueError
+        except (ValueError, TypeError):
+            raise SourceRegistryError('source_registry.invalid_lookup') from None
+        with self._lock:
+            specs = self._read_current_locked()
+            return tuple(sorted((spec for (household, audience, _), spec in specs.items()
+                if household == household_id and audience == connector_audience
+                and spec.binding.active is True and spec.binding.account.active is True),
+                key=lambda spec: str(spec.binding.source_id)))
+
     def resolve_spec_current(self, household_id: UUID, connector_audience: str, source_id: UUID,
                              *, now: datetime) -> ReadSpec:
         try:
@@ -230,12 +259,7 @@ class ProtectedReadSpecRegistry:
         except (ValueError, TypeError):
             raise SourceRegistryError('source_registry.invalid_lookup') from None
         with self._lock:
-            raw = _read_linux_file(self._path)
-            generation, specs = _document(raw)
-            digest = hashlib.sha256(raw).digest()
-            if generation < self._generation or generation == self._generation and digest != self._digest:
-                raise SourceRegistryError('source_registry.generation_changed')
-            self._generation, self._digest = generation, digest
+            specs = self._read_current_locked()
             result = specs.get((household_id, connector_audience, source_id))
             if result is None or not result.binding.active or not result.binding.account.active:
                 raise SourceRegistryError('source_registry.source_unavailable')

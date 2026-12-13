@@ -131,7 +131,8 @@ class GoogleReadBrokerTests(unittest.TestCase):
 
     def read_document(self, path):
         self.reads.append(path)
-        return wire({'schema_version':1,'generation':self.generation,'specs':[entry(self.spec)]})
+        return wire({'schema_version':1,'generation':self.generation,
+                     'specs':[entry(s) for s in getattr(self,'document_specs',(self.spec,))]})
 
     def make_broker(self, **changes):
         values=dict(security=self.security,registry=self.registry,secrets=self.secrets,tools=self.tools,
@@ -141,6 +142,20 @@ class GoogleReadBrokerTests(unittest.TestCase):
     def read(self, **changes):
         return self.broker.read_calendar(self.context,self.spec.binding.source_id,
             chosen_date=date(2026,1,3),kind=WindowKind.DAY,**changes)
+
+    def view(self,source_id=None,**changes):
+        return self.broker.view_sources(self.context,source_id,**changes)
+
+    def source_only(self, *, grant=True):
+        from home_mcp_server.security.factories import create_mcp_security_runtime
+        config=replace(self.store.config,policy=PolicySnapshot.create(1,tuple(
+            r for r in self.store.config.policy.rules if grant and r.operation=='calendar.source.read')))
+        path=Path(self.temp.name)/'source-only.sqlite3';self.store=make_store(path,config)
+        self.context=self.store.context_for_login(config.members[0].login,now=NOW)
+        with patch('home_mcp_server.security.factories._factory_inputs',return_value=(config,KEY,300,timedelta(days=30),timedelta(days=7))):
+            self.security=create_mcp_security_runtime(expected_profile=StartupProfile.FAMILY,
+                registry=self.kernel.registry,database_path=path)
+        self.kernel=self.security.kernel;self.coordinator=self.security.proposals;self.broker=self.make_broker()
 
     @staticmethod
     def frame(body):
@@ -154,6 +169,131 @@ class GoogleReadBrokerTests(unittest.TestCase):
         i=replace(self.spec.interpretation,label='Rotated example calendar')
         self.spec=replace(self.spec,binding=replace(self.spec.binding,interpretation_fingerprint=i.fingerprint),interpretation=i)
         self.generation+=1
+
+    def test_source_only_actual_factory_metadata_needs_no_event_grant_key_or_provider(self):
+        self.source_only()
+        operations=[];original=self.coordinator.authorize_resources
+        def authorize(context,tool,resources,**kwargs):
+            operations.append(tool);return original(context,tool,resources,**kwargs)
+        with patch.object(self.coordinator,'authorize_resources',side_effect=authorize):
+            result=json.loads(self.view())
+        self.assertEqual(set(result),{'schema_version','read_context','as_of','sources'})
+        source=result['sources'][0]
+        self.assertEqual(source['id'],str(self.spec.binding.source_id))
+        self.assertEqual(source['week_start'],1)
+        self.assertEqual(source['today'],NOW.date().isoformat())
+        self.assertEqual(set(source),{'id','label','calendar_timezone','week_start','today',
+            'supported_window_kinds','supported_ceilings'})
+        self.assertEqual(set(operations),{self.tools.source})
+        self.assertEqual(self.secrets.calls,[]);self.assertEqual(self.wire.calls,[])
+        self.assertNotEqual(self.spec.binding.resource.owner_principal_id,
+                            self.spec.binding.account.credential.owner_principal_id)
+
+    def test_unknown_inactive_denied_selection_uniform_empty_and_no_hidden_caps(self):
+        denied_id=UUID(int=77);inactive_id=UUID(int=78)
+        i=replace(self.spec.interpretation,limits=replace(self.spec.interpretation.limits,max_output_bytes=1))
+        denied=replace(self.spec,binding=replace(self.spec.binding,source_id=denied_id,
+            provider_source_key='synthetic-denied',resource=replace(self.spec.binding.resource,
+                resource_id=str(denied_id),collection_id=str(denied_id)),interpretation_fingerprint=i.fingerprint),interpretation=i)
+        inactive=replace(denied,binding=replace(denied.binding,source_id=inactive_id,active=False,
+            provider_source_key='synthetic-inactive',resource=replace(denied.binding.resource,
+                resource_id=str(inactive_id),collection_id=str(inactive_id))))
+        self.document_specs=(self.spec,denied,inactive)
+        bodies=[]
+        for selector in (UUID(int=79),inactive_id,denied_id):
+            result=json.loads(self.view(selector));result.pop('read_context');bodies.append(result)
+        self.assertEqual(bodies,[bodies[0]]*3);self.assertEqual(bodies[0]['sources'],[])
+        self.assertEqual(len(json.loads(self.view())['sources']),1)
+        self.assertEqual(self.secrets.calls,[]);self.assertEqual(self.wire.calls,[])
+
+    def test_empty_source_view_still_checks_global_context_before_file(self):
+        self.source_only(grant=False)
+        self.assertEqual(json.loads(self.view())['sources'],[])
+        self.reads.clear();self.revoke()
+        with self.assertRaises(PermissionError):self.view()
+        self.assertEqual(self.reads,[]);self.assertEqual(self.secrets.calls,[]);self.assertEqual(self.wire.calls,[])
+
+    def test_source_view_revocation_after_format_aborts_even_empty(self):
+        self.source_only(grant=False);self.document_specs=();outputs=[]
+        def formatter(body):self.revoke();return self.frame(body)
+        with self.assertRaises(PermissionError):outputs.append(self.view(encode_response=formatter))
+        self.assertEqual(outputs,[]);self.assertEqual(self.secrets.calls,[]);self.assertEqual(self.wire.calls,[])
+
+    def test_source_view_rotation_disable_or_removal_after_format_no_output(self):
+        original=self.spec
+        for change in ('rotate','disable','remove'):
+            self.spec=original;self.generation+=1;self.document_specs=(self.spec,)
+            def formatter(body):
+                if change=='rotate':self.rotate();self.document_specs=(self.spec,)
+                elif change=='disable':
+                    self.document_specs=(replace(self.spec,binding=replace(self.spec.binding,active=False)),);self.generation+=1
+                else:self.document_specs=();self.generation+=1
+                return self.frame(body)
+            with self.assertRaises(PermissionError):self.view(encode_response=formatter)
+        self.assertEqual(self.secrets.calls,[]);self.assertEqual(self.wire.calls,[])
+
+    def test_source_view_late_policy_and_audit_failures_no_output(self):
+        def formatter(body):
+            with self.store._connect() as connection:
+                connection.execute('UPDATE households SET policy_version=2 WHERE id=?',(str(self.context.household_id),))
+            return self.frame(body)
+        with self.assertRaises(PermissionError):self.view(encode_response=formatter)
+        with self.store._connect() as connection:
+            connection.execute('UPDATE households SET policy_version=1 WHERE id=?',(str(self.context.household_id),))
+        def failed_audit(body):
+            with self.store._connect() as connection:
+                connection.execute("CREATE TRIGGER reject_metadata_audit BEFORE INSERT ON audit_events "
+                    "WHEN NEW.event_type LIKE 'resource.batch_%' BEGIN SELECT RAISE(ABORT,'synthetic audit'); END")
+            return self.frame(body)
+        with self.assertRaises(sqlite3.DatabaseError):self.view(encode_response=failed_audit)
+        self.assertEqual(self.secrets.calls,[]);self.assertEqual(self.wire.calls,[])
+
+    def test_source_view_inner_cap_and_complete_frame_before_final_gate(self):
+        response=self.view(encode_response=self.frame)
+        self.assertTrue(response.endswith(b'\n'));self.assertEqual(response.count(b'\n'),1)
+        self.assertEqual(len(json.loads(response)['result']['sources']),1)
+        i=replace(self.spec.interpretation,limits=replace(self.spec.interpretation.limits,max_output_bytes=1))
+        self.spec=replace(self.spec,binding=replace(self.spec.binding,interpretation_fingerprint=i.fingerprint),interpretation=i)
+        self.generation+=1;formatted=[]
+        with self.assertRaises(ValueError):self.view(encode_response=lambda body:formatted.append(body))
+        self.assertEqual(formatted,[])
+
+    def test_source_view_visible_deadline_anchored_before_first_file(self):
+        i=replace(self.spec.interpretation,limits=replace(self.spec.interpretation.limits,aggregate_seconds=1,request_seconds=1))
+        self.spec=replace(self.spec,binding=replace(self.spec.binding,interpretation_fingerprint=i.fingerprint),interpretation=i)
+        clock=[0.0];self.broker=self.make_broker(monotonic=lambda:clock[0])
+        def formatter(body):clock[0]=2.0;return self.frame(body)
+        with self.assertRaisesRegex(SourceReadError,'metadata_deadline'):self.view(encode_response=formatter)
+        self.assertEqual(self.secrets.calls,[]);self.assertEqual(self.wire.calls,[])
+
+    def test_source_view_civil_day_rollover_rejects_without_reencoding(self):
+        clock=[NOW];self.broker=self.make_broker(clock=lambda:clock[0]);formats=[]
+        def formatter(body):formats.append(body);clock[0]+=timedelta(days=1);return self.frame(body)
+        with self.assertRaisesRegex(SourceReadError,'civil_day_changed'):self.view(encode_response=formatter)
+        self.assertEqual(len(formats),1);self.assertEqual(self.secrets.calls,[]);self.assertEqual(self.wire.calls,[])
+
+    def test_source_view_invalid_selector_and_async_encoder_before_file(self):
+        async def formatter(body):return body
+        for selector,encoder in ((str(self.spec.binding.source_id),None),(UUID(int=0),None),(None,formatter)):
+            with self.assertRaises(SourceReadError):self.view(selector,encode_response=encoder)
+        self.assertEqual(self.reads,[]);self.assertEqual(self.secrets.calls,[]);self.assertEqual(self.wire.calls,[])
+
+    def test_source_view_midnight_after_last_canonical_batch_returns_no_bytes(self):
+        clock=[NOW.replace(hour=23,minute=59,second=59,microsecond=0)]
+        self.broker=self.make_broker(clock=lambda:clock[0]);batches=[];formatted=[];outputs=[]
+        original=self.coordinator.authorize_resources
+        def authorize(context,tool,resources,**kwargs):
+            result=original(context,tool,resources,**kwargs)
+            if tool==self.tools.source and resources:
+                batches.append(tool)
+                if len(batches)==3:clock[0]+=timedelta(seconds=2)
+            return result
+        def formatter(body):formatted.append(body);return self.frame(body)
+        with patch.object(self.coordinator,'authorize_resources',side_effect=authorize):
+            with self.assertRaisesRegex(SourceReadError,'civil_day_changed'):
+                outputs.append(self.view(encode_response=formatter))
+        self.assertEqual(len(batches),3);self.assertEqual(len(formatted),1);self.assertEqual(outputs,[])
+        self.assertEqual(self.secrets.calls,[]);self.assertEqual(self.wire.calls,[])
 
     def test_actual_adapter_transport_and_projection_fallback_no_provider_ids(self):
         result=json.loads(self.read())

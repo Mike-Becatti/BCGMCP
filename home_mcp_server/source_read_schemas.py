@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from enum import Enum
 import json
 from uuid import UUID
@@ -35,10 +35,10 @@ def _content(value: str | None, maximum: int) -> None:
         raise ReadSpecError("source_read.invalid_content")
 
 
-def encode_read_response(value: CalendarRead | DeviceRead | ReadNavigation | ConnectionStatus | ManualGuide,
+def encode_read_response(value: CalendarRead | DeviceRead | ReadNavigation | ConnectionStatus | ManualGuide | GoogleSourceView,
                          *, max_output_bytes: int = MAX_OUTPUT_BYTES) -> bytes:
     """No arbitrary mapping accepted; cap UTF-8 bytes before MCP duplication."""
-    if (type(value) not in {CalendarRead, DeviceRead, ReadNavigation, ConnectionStatus, ManualGuide}
+    if (type(value) not in {CalendarRead, DeviceRead, ReadNavigation, ConnectionStatus, ManualGuide, GoogleSourceView}
             or type(max_output_bytes) is not int or not 1 <= max_output_bytes <= MAX_OUTPUT_BYTES):
         raise ReadSpecError("source_read.invalid_response")
     chunks, size = [], 0
@@ -233,3 +233,52 @@ class ManualGuide:
     def to_json(self) -> dict:
         return {"schema_version": 1, "source_id": _id(self.source_id), "label": self.label,
                 "as_of": _utc(self.as_of), "steps": list(self.steps)}
+
+
+@dataclass(frozen=True, slots=True)
+class GoogleSourceChoice:
+    """Already SOURCE-authorized metadata. Supported ceilings are NOT event grants."""
+    id: UUID
+    label: str
+    calendar_timezone: str
+    week_start: int
+    today: date
+    supported_window_kinds: tuple[str, ...] = ('day', 'week')
+    supported_ceilings: tuple[Projection, ...] = (Projection.FREEBUSY, Projection.SUMMARY, Projection.DETAILS)
+
+    def __post_init__(self):
+        _id(self.id); canonical_text(self.label, 128); resolve_calendar_zone(self.calendar_timezone)
+        if (type(self.week_start) is not int or not 1 <= self.week_start <= 7 or type(self.today) is not date
+                or type(self.supported_window_kinds) is not tuple or not self.supported_window_kinds
+                or any(type(v) is not str or v not in {'day', 'week'} for v in self.supported_window_kinds)
+                or len(set(self.supported_window_kinds)) != len(self.supported_window_kinds)
+                or type(self.supported_ceilings) is not tuple or not self.supported_ceilings
+                or any(type(v) is not Projection for v in self.supported_ceilings)
+                or len(set(self.supported_ceilings)) != len(self.supported_ceilings)):
+            raise ReadSpecError('source_read.invalid_source_choice')
+
+    def to_json(self) -> dict:
+        return {'id': _id(self.id), 'label': self.label, 'calendar_timezone': self.calendar_timezone,
+            'week_start': self.week_start, 'today': self.today.isoformat(),
+            'supported_window_kinds': list(self.supported_window_kinds),
+            'supported_ceilings': [v.value for v in self.supported_ceilings]}
+
+
+@dataclass(frozen=True, slots=True)
+class GoogleSourceView:
+    read_context: UUID
+    as_of: datetime
+    sources: tuple[GoogleSourceChoice, ...]
+
+    def __post_init__(self):
+        _id(self.read_context); _utc(self.as_of)
+        if (type(self.sources) is not tuple or len(self.sources) > 64
+                or any(type(v) is not GoogleSourceChoice for v in self.sources)
+                or len({v.id for v in self.sources}) != len(self.sources)
+                or any(v.today != self.as_of.astimezone(resolve_calendar_zone(v.calendar_timezone)).date()
+                       for v in self.sources)):
+            raise ReadSpecError('source_read.invalid_source_view')
+
+    def to_json(self) -> dict:
+        return {'schema_version': 1, 'read_context': _id(self.read_context), 'as_of': _utc(self.as_of),
+                'sources': [v.to_json() for v in self.sources]}

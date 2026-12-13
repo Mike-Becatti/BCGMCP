@@ -296,6 +296,62 @@ class RegistryDocumentTests(unittest.TestCase):
             opener.assert_not_called()
 
 
+class RegistryEnumerationTests(unittest.TestCase):
+    @staticmethod
+    def active_spec(number, provider=SourceProvider.GOOGLE, household=UUID(int=2)):
+        spec=fixture(provider)
+        account=replace(spec.binding.account,account_id=UUID(int=200+number),household_id=household,
+                        active=True,provider_account_key='synthetic-verified-account')
+        binding=replace(spec.binding,source_id=UUID(int=number),account=account,active=True,
+            provider_source_key='synthetic-source-'+str(number),
+            resource=replace(spec.binding.resource,household_id=household,resource_id=str(UUID(int=number)),
+                             collection_id=str(UUID(int=number))))
+        return replace(spec,binding=binding)
+
+    def test_enum_active_household_audience_sorted_and_not_a_grant(self):
+        google=self.active_spec(10);cloud=self.active_spec(20,SourceProvider.ICLOUD)
+        ha=self.active_spec(4,SourceProvider.HOME_ASSISTANT)
+        inactive=self.active_spec(30);inactive=replace(inactive,binding=replace(inactive.binding,active=False))
+        disabled=self.active_spec(40);disabled=replace(disabled,binding=replace(disabled.binding,
+            active=False,account=replace(disabled.binding.account,active=False)))
+        foreign=self.active_spec(50,household=UUID(int=99))
+        raw=wire({'schema_version':1,'generation':1,'specs':[entry(s) for s in (cloud,ha,foreign,disabled,google,inactive)]})
+        registry=ProtectedReadSpecRegistry('/secure/spec.json')
+        with patch(TARGET+'_read_linux_file',return_value=raw) as reader:
+            values=registry.enumerate_specs_current(UUID(int=2),'calendar',now=NOW)
+            self.assertIs(type(values),tuple)
+            self.assertEqual([s.binding.source_id.int for s in values],[10,20])
+            self.assertEqual(registry.enumerate_specs_current(UUID(int=2),'home_assistant',now=NOW),(ha,))
+            self.assertEqual(registry.resolve_current(UUID(int=2),'calendar',UUID(int=10),now=NOW),google.binding)
+        self.assertEqual(reader.call_count,3)
+
+    def test_enum_fresh_bytes_shared_highwater_and_invalid_inputs_before_read(self):
+        registry=ProtectedReadSpecRegistry('/secure/spec.json');spec=self.active_spec(10)
+        changed=replace(spec,interpretation=replace(spec.interpretation,label='Changed label'),
+            binding=replace(spec.binding,interpretation_fingerprint=replace(spec.interpretation,label='Changed label').fingerprint))
+        first=wire({'schema_version':1,'generation':1,'specs':[entry(spec)]})
+        second=wire({'schema_version':1,'generation':2,'specs':[entry(changed)]})
+        with patch(TARGET+'_read_linux_file',side_effect=[first,second,first,b'bad']):
+            self.assertEqual(registry.enumerate_specs_current(UUID(int=2),'calendar',now=NOW),(spec,))
+            self.assertEqual(registry.enumerate_specs_current(UUID(int=2),'calendar',now=NOW),(changed,))
+            with self.assertRaisesRegex(SourceRegistryError,'generation_changed'):
+                registry.resolve_current(UUID(int=2),'calendar',UUID(int=10),now=NOW)
+            with self.assertRaises(SourceRegistryError):registry.enumerate_specs_current(UUID(int=2),'calendar',now=NOW)
+        with patch(TARGET+'_read_linux_file') as reader:
+            for household,audience,now in ((str(UUID(int=2)),'calendar',NOW),(UUID(int=0),'calendar',NOW),
+                    (UUID(int=2),'ynab',NOW),(UUID(int=2),'calendar',None)):
+                with self.assertRaises(SourceRegistryError):registry.enumerate_specs_current(household,audience,now=now)
+            reader.assert_not_called()
+
+    def test_current_enumeration_max64_no_clipping_or_stale_fallback(self):
+        specs=[self.active_spec(100+n) for n in range(64)]
+        registry=ProtectedReadSpecRegistry('/secure/spec.json')
+        with patch(TARGET+'_read_linux_file',return_value=wire({'schema_version':1,'generation':1,'specs':[entry(s) for s in specs]})):
+            self.assertEqual(len(registry.enumerate_specs_current(UUID(int=2),'calendar',now=NOW)),64)
+        with patch(TARGET+'_read_linux_file',return_value=wire({'schema_version':1,'generation':2,'specs':[entry(s) for s in specs]+[entry(specs[0])]})):
+            with self.assertRaises(SourceRegistryError):registry.enumerate_specs_current(UUID(int=2),'calendar',now=NOW)
+
+
 class LinuxFileMetadataTests(unittest.TestCase):
     def test_group_read_traverse_and_inode_verified_full_chain(self):
         fs = FakeLinuxFiles(b'{"example":1}')

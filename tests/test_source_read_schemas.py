@@ -10,6 +10,7 @@ from home_mcp_server.source_read_bindings import ReadSpecError
 from home_mcp_server.source_read_schemas import (
     CalendarItem, CalendarRead, ConnectionStatus, DeviceRead, ManualGuide,
     NavigationEntry, Projection, ReadNavigation, encode_read_response,
+    GoogleSourceChoice, GoogleSourceView,
 )
 
 NOW = datetime(2026, 1, 3, 10, tzinfo=timezone.utc)
@@ -120,6 +121,34 @@ class ReadSchemaTests(unittest.TestCase):
         self.assertEqual(set(json.loads(encode_read_response(guide))), {'schema_version', 'source_id', 'label', 'as_of', 'steps'})
         with self.assertRaises(TypeError):
             ManualGuide(UUID(int=1), 'Example source', NOW, ('Step',), credential='secret')
+
+    def test_source_view_uniform_closed_metadata_today_at_as_of_not_event_grants(self):
+        as_of=NOW.replace(hour=23,minute=30)
+        choice=GoogleSourceChoice(UUID(int=1),'Example source','Asia/Tokyo',1,date(2026,1,4))
+        value=GoogleSourceView(UUID(int=2),as_of,(choice,))
+        result=json.loads(encode_read_response(value))
+        self.assertEqual(set(result),{'schema_version','read_context','as_of','sources'})
+        self.assertEqual(set(result['sources'][0]),{'id','label','calendar_timezone','week_start','today',
+                                                  'supported_window_kinds','supported_ceilings'})
+        self.assertEqual(result['sources'][0]['today'],'2026-01-04')
+        self.assertEqual(result['sources'][0]['supported_ceilings'],['freebusy','summary','details'])
+        self.assertNotIn('allowed_operations',json.dumps(result));self.assertNotIn('Connected',json.dumps(result))
+        with self.assertRaises(ReadSpecError):GoogleSourceView(UUID(int=2),as_of,(replace(choice,today=date(2026,1,3)),))
+
+    def test_source_view_strict_week_date_duplicates_mutable_and_support_enums(self):
+        choice=GoogleSourceChoice(UUID(int=1),'Example source','UTC',7,date(2026,1,3))
+        for changes in ({'week_start':True},{'week_start':0},{'today':NOW},
+                        {'supported_window_kinds':['day']},{'supported_window_kinds':('day','day')},
+                        {'supported_ceilings':('details',)}):
+            with self.assertRaises(ReadSpecError):replace(choice,**changes)
+        for sources in ([choice],(choice,choice),tuple(replace(choice,id=UUID(int=n)) for n in range(1,66))):
+            with self.assertRaises(ReadSpecError):GoogleSourceView(UUID(int=99),NOW,sources)
+
+    def test_source_metadata_output_cap_exact_encoded_bytes(self):
+        value=GoogleSourceView(UUID(int=2),NOW,(GoogleSourceChoice(UUID(int=1),'Example source','UTC',1,NOW.date()),))
+        raw=encode_read_response(value)
+        self.assertEqual(encode_read_response(value,max_output_bytes=len(raw)),raw)
+        with self.assertRaisesRegex(ReadSpecError,'output_limit'):encode_read_response(value,max_output_bytes=len(raw)-1)
 
 
 if __name__ == '__main__':

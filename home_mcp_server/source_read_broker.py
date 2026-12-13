@@ -17,7 +17,9 @@ from .security.source_access import SourceReadAuthority
 from .security.source_bindings import SourceProvider
 from .source_read_bindings import ReadSpec, resolve_calendar_zone
 from .source_read_registry import ProtectedReadSpecRegistry
-from .source_read_schemas import CalendarItem, CalendarRead, Projection, encode_read_response
+from .source_read_schemas import (
+    CalendarItem, CalendarRead, Projection, GoogleSourceChoice, GoogleSourceView, encode_read_response,
+)
 from .integrations.calendar.https_read import GoogleHttpsReadTransport
 from .integrations.calendar.projection import CalendarProjection, classify_event_resource, project_event
 from .integrations.calendar.time_windows import WindowKind, civil_query_window
@@ -173,6 +175,94 @@ class GoogleReadBroker:
             decisions[level] = results
         return tuple(next((level for level in levels
                            if decisions[level][index].decision.allowed), None) for index in range(len(resources)))
+
+    def _current_google_sources(self, context):
+        return tuple(spec for spec in self._registry.enumerate_specs_current(
+            context.household_id, 'calendar', now=self._now())
+            if spec.binding.account.provider_kind is SourceProvider.GOOGLE)
+
+    def _authorized_sources(self, context, specs):
+        resources = tuple(spec.binding.resource for spec in specs)
+        descriptor = self._security.kernel.registry.require(self._tools.source)
+        results = self._security.proposals.authorize_resources(context, self._tools.source,
+                                                               resources, now=self._now())
+        if type(results) is not tuple or len(results) != len(resources):
+            raise SourceReadError('source_read.invalid_authorization')
+        allowed = []
+        for spec, resource, result in zip(specs, resources, results):
+            if type(result) is not ToolAuthorizationResult:
+                raise SourceReadError('source_read.invalid_authorization')
+            if not result.decision.allowed:
+                continue
+            call = result.authorized_call
+            if (call.context is not context or call.resource is not resource or call.descriptor is not descriptor
+                    or call.arguments or descriptor.action is not Action.VIEW
+                    or descriptor.operation != 'calendar.source.read' or descriptor.resource_type != 'calendar.source'
+                    or descriptor.connector_audience != 'calendar' or descriptor.requires_prepared_mutation is not False
+                    or result.decision.allowed is not True or type(result.decision.policy_version) is not int
+                    or result.decision.policy_version != context.policy_version
+                    or result.decision.operation != descriptor.operation or result.decision.risk_class != descriptor.risk_class):
+                raise SourceReadError('source_read.invalid_authorization')
+            allowed.append(spec)
+        return tuple(allowed)
+
+    @staticmethod
+    def _source_signature(specs):
+        return tuple((spec.binding.source_id, spec.fingerprint) for spec in specs)
+
+    def view_sources(self, context: RequestContext, source_id: UUID | None = None, *,
+                     encode_response: Callable[[bytes], bytes] | None = None) -> bytes:
+        if self._enabled is not True:
+            raise SourceReadError('source_read.disabled')
+        if (type(context) is not RequestContext or context.startup_profile is not StartupProfile.FAMILY
+                or source_id is not None and (type(source_id) is not UUID or not source_id.int)):
+            raise SourceReadError('source_read.invalid_request')
+        _check_formatter(encode_response)
+        self._check_tools()
+        budget = WindowReadBudget(clock=self._monotonic)  # Starts before config/auth IO; no GET is claimed.
+        coordinator = self._security.proposals
+        coordinator.authorize_resources(context, self._tools.source, (), now=self._now())
+        kernel = self._security.kernel
+        identity = (kernel.registry, kernel.policy, kernel.policy.snapshot)
+        candidates = self._current_google_sources(context)
+        # Authorize the same bounded real candidate set before optional selection.
+        # Unknown/inactive/denied selectors do not choose a different audit path.
+        allowed = self._authorized_sources(context, candidates)
+        visible = tuple(s for s in allowed if source_id is None or s.binding.source_id == source_id)
+        # Support validation after ordinary source denials avoids denied-source existence leaks.
+        for spec in visible:
+            self._supported(spec)
+        output_cap = min((s.interpretation.limits.max_output_bytes for s in visible), default=1_048_576)
+        seconds = min((s.interpretation.limits.aggregate_seconds for s in visible), default=10)
+        as_of = self._now()
+        zones = tuple(resolve_calendar_zone(s.interpretation.calendar_timezone) for s in visible)
+        choices = tuple(GoogleSourceChoice(s.binding.source_id, s.interpretation.label,
+            s.interpretation.calendar_timezone, s.interpretation.week_start,
+            as_of.astimezone(zone).date()) for s, zone in zip(visible, zones))
+        body = encode_read_response(GoogleSourceView(uuid4(), as_of, choices), max_output_bytes=output_cap)
+        encoded = _format_response(body, encode_response)
+
+        # Fresh whole-file read and source decisions AFTER all formatting, even for zero visible sources.
+        current_candidates = self._current_google_sources(context)
+        allowed = self._authorized_sources(context, current_candidates)
+        current = tuple(s for s in allowed if source_id is None or s.binding.source_id == source_id)
+        if self._source_signature(current) != self._source_signature(visible):
+            raise SourceReadError('source_read.authorization_changed')
+        # The last actual source batch can itself cross midnight; sample the clock afterward.
+        allowed = self._authorized_sources(context, current_candidates)
+        final = tuple(s for s in allowed if source_id is None or s.binding.source_id == source_id)
+        if (self._source_signature(final) != self._source_signature(visible)
+                or kernel.registry is not identity[0] or kernel.policy is not identity[1]
+                or kernel.policy.snapshot is not identity[2]):
+            raise SourceReadError('source_read.authorization_changed')
+        remaining = budget.check_deadline()
+        final_now = self._now()
+        for choice, zone in zip(choices, zones):
+            if choice.today != final_now.astimezone(zone).date():
+                raise SourceReadError('source_read.civil_day_changed')
+        if 10 - remaining >= seconds or final_now >= context.session_expires_at:
+            raise SourceReadError('source_read.metadata_deadline')
+        return encoded
 
     def read_calendar(self, context: RequestContext, source_id: UUID, *,
                       chosen_date: date, kind: WindowKind,
