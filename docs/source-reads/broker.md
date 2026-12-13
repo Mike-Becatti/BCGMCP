@@ -9,7 +9,9 @@ HA, connection status/guide and CalDAV agenda are not implemented here.
 ```python
 GoogleReadBroker(security, registry, secrets, tools, *, enabled=False,
                  clock=trusted_utc_clock, monotonic=trusted_monotonic_clock)
-broker.read_calendar(verified_context, source_id, *, chosen_date, kind)  # bytes
+broker.read_calendar(verified_context, source_id, *, chosen_date, kind,
+                     maximum_projection=Projection.DETAILS,
+                     encode_response=None)  # bytes
 ```
 
 `chosen_date` is an explicit `date`, and `kind` is the committed `WindowKind`.
@@ -17,6 +19,14 @@ There is no caller timezone, account, endpoint, label, credential, owner, policy
 projection claim or provider ID input. The source UUID is an opaque handle, not a
 grant. The RequestContext is already verified at an internal boundary; this
 broker does not deserialize or authenticate a wire envelope.
+
+`maximum_projection` is an **exact Root Projection enum** chosen by the trusted
+server route; it is not a UI/caller grant. The default DETAILS preserves existing
+behavior. SUMMARY considers only independently authorized summary/free-busy;
+FREEBUSY considers only free-busy. The initial empty gates, candidate item batches
+and final item rechecks call no higher projection operation. Server descriptor
+contract validation still requires all four actual registered descriptors. Even
+an actor with an exact-item details grant receives no details under a lower cap.
 
 ## Trusted canonical composition, not class-based provenance
 
@@ -115,8 +125,10 @@ not assumed to be 24 hours. No task-private timezone helper is imported.
    UTC timed spans and IANA event zones. Only opaque UUID handles are emitted,
    never provider ID/ETag/UID/endpoint/reference fields, hidden counts or usage.
 6. Encode the **whole** result within the fingerprinted lower output cap and hard
-   1 MiB ceiling. No partial page or clipped success is returned on overflow.
-   Then repeat durable item projection decisions; any level change rejects the
+   1 MiB ceiling. Apply the optional complete-frame formatter described below,
+   before repeating any final authorization. No partial page or clipped success
+   is returned on overflow. Then repeat durable item projection decisions at the
+   same projection ceiling; any level change rejects the
    already-encoded candidate. Last, reload/check full current source binding and
    commit a fresh source/context VIEW/audit, check public registry/policy identity,
    aggregate deadline and fresh expiry clock, and return bytes. No provider IO or
@@ -126,6 +138,45 @@ No local source/context/DB check can give a remote/filesystem atomic CAS. A chan
 after the final gate is a residual observation window. Provider classification
 describes the complete observed window; actor/historical-owner claims are not
 invented. Stable specs/digests do not prove external account or event currentness.
+
+## Complete-frame encoding before the final gate
+
+`encode_response=None` returns the existing inner body bytes, preserving direct
+broker compatibility. Otherwise the trusted Root factory supplies a synchronous
+**pure, nonpublishing serializer** with the shape `Callable[[bytes], bytes]`.
+It receives only the already-bounded inner JSON body, not a context, grant,
+SourceReadAccess, key/reference or portable publication permit. No UI or wire
+input may select a callable. Callable typing cannot establish purity or factory
+origin; trusted real server wiring must establish both.
+
+The formatter must build the **entire** structured JSON-RPC response including
+its request ID, envelope and one terminating LF before returning. It must perform
+no stdout/publication, provider/key/config IO or other effect. The broker rejects
+noncallables and coroutine/async-generator functions or async callable objects
+before config/key/provider acquisition. A wrapped awaitable result is closed or
+cancelled when that synchronous cleanup is exposed, then rejected; coroutine
+cleanup results are closed rather than awaited. Non-bytes (including subclasses
+and bytearray), missing LF or multiple LF frames reject. A nonclosable awaitable
+still rejects and may never be used as a result. No async work is awaited.
+
+The final formatted frame must be **at most 8,388,608 bytes INCLUDING LF**. A
+larger frame raises before publication. The independent fingerprinted inner cap
+still applies first, so the formatter cannot rescue an oversized source result
+by truncating it. No JSON-RPC text/structured duplication or CRLF translation is
+added here. Formatter exceptions propagate unchanged; the broker returns nothing.
+
+All final projection/source/context/policy/audit checks and aggregate deadline
+checks occur **after** successful formatting, including a slow formatter. State
+loss during formatting denies rather than returning its buffered bytes. Tests
+deliberately mutate synthetic state from the formatter to exercise these final
+gates; that is fault injection, not production formatter behavior.
+
+Real Root transport integration must later write these already-framed bytes
+**once**, without re-encoding, newline translation, wrapping or logging/publishing
+before the gate. This slice does not implement that transport. It does not claim
+an atomic remote/filesystem write or PWA session gate. No reusable finalizer,
+cached authority, snapshot token or public permit is returned. Actual PWA session
+revalidation after child IO remains a separate integration requirement.
 
 ## Explicit synthetic validation
 
@@ -148,6 +199,14 @@ fallback, initial/after-secret/page-one/last-IO/after-encoding revocation, sourc
 interpretation rotation, policy bump, early/late audit faults, exact callback
 exception identity/no later GET, shared lower GET/output caps, invalid clocks,
 empty global denial and ISO/DST window conversion.
+
+The Phase A cohort additionally exercises all three ceilings with actual audited
+operation sets, no escalation despite a details grant, default-body compatibility,
+exact framed-byte preservation, the full 8 MiB LF-inclusive boundary and +1 byte,
+inner-before-formatter cap, invalid/async/awaitable outputs, exception identity,
+late formatter source/context/policy/audit loss, and shared-deadline expiry after
+post-formatter canonical checks. No actual Root stdout or HTTP publication is
+claimed by these internal broker tests.
 
 No live provider/TLS/DNS, real credential backend, actual source config, user
 session, production DB, App/model/wire registration, held harness, global test

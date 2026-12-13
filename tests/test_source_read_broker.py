@@ -16,7 +16,10 @@ from home_mcp_server.security.contracts import SecretValue
 from home_mcp_server.security.factories import SqliteAuditAdapter, SqliteProposalCoordinator
 from home_mcp_server.security.kernel import PolicySecurityKernel
 from home_mcp_server.source_read_bindings import ReadSpec, SourceInterpretation, TransportSpec
-from home_mcp_server.source_read_broker import GoogleReadBroker, GoogleReadTools, SourceReadError
+from home_mcp_server.source_read_broker import (
+    GoogleReadBroker, GoogleReadTools, SourceReadError, MAX_FORMATTED_RESPONSE_BYTES,
+)
+from home_mcp_server.source_read_schemas import Projection
 from home_mcp_server.source_read_registry import ProtectedReadSpecRegistry
 from home_mcp_server.integrations.calendar.time_windows import WindowKind
 from home_mcp_server.integrations.calendar.models import EventIdentity
@@ -135,9 +138,13 @@ class GoogleReadBrokerTests(unittest.TestCase):
                     enabled=True,clock=lambda:NOW)
         return GoogleReadBroker(**(values|changes))
 
-    def read(self):
+    def read(self, **changes):
         return self.broker.read_calendar(self.context,self.spec.binding.source_id,
-            chosen_date=date(2026,1,3),kind=WindowKind.DAY)
+            chosen_date=date(2026,1,3),kind=WindowKind.DAY,**changes)
+
+    @staticmethod
+    def frame(body):
+        return b'{"jsonrpc":"2.0","id":1,"result":'+body+b'}\n'
 
     def revoke(self):
         with self.store._connect() as connection:
@@ -306,6 +313,143 @@ class GoogleReadBrokerTests(unittest.TestCase):
         self.broker=self.make_broker(clock=lambda:None)
         with self.assertRaises(SourceReadError):self.read()
         self.assertEqual(self.reads,[]);self.assertEqual(self.secrets.calls,[])
+
+    def test_projection_ceiling_narrows_rows_fields_and_actual_audited_operations(self):
+        for maximum, expected, allowed in (
+            (Projection.DETAILS,'details',{'calendar.read.details','calendar.read.summary','calendar.read.free_busy'}),
+            (Projection.SUMMARY,'summary',{'calendar.read.summary','calendar.read.free_busy'}),
+            (Projection.FREEBUSY,'freebusy',{'calendar.read.free_busy'})):
+            with self.store._connect() as connection:
+                last=connection.execute('SELECT COALESCE(max(rowid),0) FROM audit_events').fetchone()[0]
+            self.wire.pages=[page([event('detail-visible')])]
+            item=json.loads(self.read(maximum_projection=maximum))['items'][0]
+            self.assertEqual(item['projection'],expected)
+            self.assertEqual('title' in item,maximum is not Projection.FREEBUSY)
+            self.assertEqual('description' in item,maximum is Projection.DETAILS)
+            self.assertEqual('location' in item,maximum is Projection.DETAILS)
+            with self.store._connect() as connection:
+                operations={row[0] for row in connection.execute(
+                    'SELECT exact_operation FROM audit_events WHERE rowid>?',(last,))}
+            self.assertEqual(operations,allowed|{'calendar.source.read'})
+
+    def test_invalid_ceiling_or_formatter_rejects_before_any_config_key_or_wire(self):
+        async def asynchronous(body):return self.frame(body)
+        class AsyncCallable:
+            async def __call__(self,body):return body
+        for maximum in ('details',None,True,{},1):
+            with self.assertRaises(SourceReadError):self.read(maximum_projection=maximum)
+        for encoder in (1,{},[],asynchronous,AsyncCallable()):
+            with self.assertRaises(SourceReadError):self.read(encode_response=encoder)
+        self.assertEqual(self.reads,[]);self.assertEqual(self.secrets.calls,[]);self.assertEqual(self.wire.calls,[])
+
+    def test_default_body_and_complete_frame_keep_exact_inner_bytes(self):
+        bodies=[]
+        def formatter(body):bodies.append(body);return self.frame(body)
+        result=self.read(encode_response=formatter)
+        self.assertEqual(result,self.frame(bodies[0]))
+        self.assertEqual(result.count(b'\n'),1)
+        self.assertEqual(json.loads(result)['result'],json.loads(bodies[0]))
+        self.wire.pages=[page()]
+        default=self.read()
+        self.assertFalse(default.endswith(b'\n'));self.assertEqual(json.loads(default)['page'],{'state':'complete'})
+
+    def test_full_formatted_wire_exact_8mib_including_newline_and_one_byte_over(self):
+        def sized(target):
+            def formatter(body):
+                prefix=b'{"jsonrpc":"2.0","id":1,"result":'+body+b',"padding":"'
+                suffix=b'"}\n'
+                return prefix+b'x'*(target-len(prefix)-len(suffix))+suffix
+            return formatter
+        result=self.read(encode_response=sized(MAX_FORMATTED_RESPONSE_BYTES))
+        self.assertEqual(len(result),MAX_FORMATTED_RESPONSE_BYTES);self.assertTrue(result.endswith(b'\n'))
+        self.wire.pages=[page()]
+        with self.assertRaisesRegex(SourceReadError,'formatted_response_limit'):
+            self.read(encode_response=sized(MAX_FORMATTED_RESPONSE_BYTES+1))
+
+    def test_inner_fingerprinted_cap_applies_before_formatter(self):
+        i=replace(self.spec.interpretation,limits=replace(self.spec.interpretation.limits,max_output_bytes=1))
+        self.spec=replace(self.spec,binding=replace(self.spec.binding,interpretation_fingerprint=i.fingerprint),interpretation=i)
+        with patch.object(self,'frame',wraps=self.frame) as formatter:
+            with self.assertRaisesRegex(ValueError,'output_limit'):self.read(encode_response=formatter)
+            formatter.assert_not_called()
+
+    def test_wrapped_awaitables_closed_and_nonbytes_or_multiframe_rejected(self):
+        async def pending():return b'{}\n'
+        coroutine=pending()
+        with self.assertRaises(SourceReadError):self.read(encode_response=lambda body:coroutine)
+        self.assertIsNone(coroutine.cr_frame)
+        class Awaitable:
+            closed=False
+            def __await__(self):yield
+            def close(self):self.closed=True
+        value=Awaitable();self.wire.pages=[page()]
+        with self.assertRaises(SourceReadError):self.read(encode_response=lambda body:value)
+        self.assertTrue(value.closed)
+        class CancellableAwaitable:
+            cancelled=False
+            def __await__(self):yield
+            def cancel(self):self.cancelled=True
+        value=CancellableAwaitable();self.wire.pages=[page()]
+        with self.assertRaises(SourceReadError):self.read(encode_response=lambda body:value)
+        self.assertTrue(value.cancelled)
+        class ByteSubclass(bytes):pass
+        for value in (None,bytearray(b'{}\n'),ByteSubclass(b'{}\n'),b'{}',b'{}\n{}\n'):
+            self.wire.pages=[page()]
+            with self.assertRaises(SourceReadError):self.read(encode_response=lambda body,value=value:value)
+
+    def test_formatter_exception_identity_propagates_without_output(self):
+        failure=OSError('synthetic formatter fault')
+        def formatter(body):raise failure
+        returned=[]
+        with self.assertRaises(OSError) as raised:returned.append(self.read(encode_response=formatter))
+        self.assertIs(raised.exception,failure);self.assertEqual(returned,[]);self.assertEqual(len(self.wire.calls),1)
+
+    def test_formatter_context_revocation_and_policy_bump_abort_no_output(self):
+        for change in ('revoke','policy'):
+            with self.store._connect() as connection:
+                connection.execute('UPDATE sessions SET revoked_at=NULL WHERE id=?',(str(self.context.session_id),))
+                connection.execute('UPDATE households SET policy_version=1 WHERE id=?',(str(self.context.household_id),))
+            self.wire.pages=[page()]
+            def formatter(body):
+                if change=='revoke':self.revoke()
+                else:
+                    with self.store._connect() as connection:
+                        connection.execute('UPDATE households SET policy_version=2 WHERE id=?',(str(self.context.household_id),))
+                return self.frame(body)
+            with self.assertRaises(PermissionError):self.read(encode_response=formatter)
+
+    def test_formatter_source_rotation_and_disable_abort_no_output(self):
+        original=self.spec
+        for change in ('rotate','disable'):
+            self.spec=original;self.generation+=1;self.wire.pages=[page()]
+            def formatter(body):
+                if change=='rotate':self.rotate()
+                else:
+                    self.spec=replace(self.spec,binding=replace(self.spec.binding,active=False));self.generation+=1
+                return self.frame(body)
+            with self.assertRaises(PermissionError):self.read(encode_response=formatter)
+
+    def test_formatter_late_audit_failure_no_output(self):
+        def formatter(body):
+            with self.store._connect() as connection:
+                connection.execute("CREATE TRIGGER reject_formatted_audit BEFORE INSERT ON audit_events "
+                    "WHEN NEW.event_type LIKE 'resource.batch_%' BEGIN SELECT RAISE(ABORT,'synthetic audit'); END")
+            return self.frame(body)
+        with self.assertRaises(sqlite3.DatabaseError):self.read(encode_response=formatter)
+        self.assertEqual(len(self.wire.calls),1)
+
+    def test_slow_formatter_consumes_same_deadline_and_audits_before_timeout(self):
+        clock=[0.0];self.broker=self.make_broker(monotonic=lambda:clock[0]);after_formatter=[]
+        original=self.coordinator.authorize_resources;formatted=[False]
+        def authorize(*args,**kwargs):
+            if formatted[0]:after_formatter.append(args[1])
+            return original(*args,**kwargs)
+        def formatter(body):formatted[0]=True;clock[0]=11.0;return self.frame(body)
+        with patch.object(self.coordinator,'authorize_resources',side_effect=authorize):
+            with self.assertRaisesRegex(ValueError,'window_budget_exhausted'):
+                self.read(encode_response=formatter)
+        self.assertEqual(set(after_formatter),{self.tools.details,self.tools.summary,self.tools.free_busy})
+        self.assertEqual(len(self.wire.calls),1)
 
 
 if __name__=='__main__':unittest.main()

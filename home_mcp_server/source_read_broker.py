@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 import inspect
 import time
+from typing import Callable
 from uuid import UUID, uuid4
 
 from .runtime import FamilySecurityDependencies
@@ -25,6 +26,46 @@ from .integrations.calendar.window_read import GoogleWindowReadAdapter, WindowRe
 
 class SourceReadError(PermissionError):
     """Stable generic broker codes; no raw data in exceptions."""
+
+
+MAX_FORMATTED_RESPONSE_BYTES = 8_388_608  # Whole single JSON-RPC frame INCLUDING LF.
+
+
+def _projection_levels(maximum_projection: Projection) -> tuple[str, ...]:
+    if type(maximum_projection) is not Projection:
+        raise SourceReadError('source_read.invalid_projection_ceiling')
+    levels = ('details', 'summary', 'free_busy')
+    return levels[(Projection.DETAILS, Projection.SUMMARY, Projection.FREEBUSY).index(maximum_projection):]
+
+
+def _check_formatter(formatter: Callable[[bytes], bytes] | None) -> None:
+    if formatter is not None and (not callable(formatter)
+            or inspect.iscoroutinefunction(formatter) or inspect.isasyncgenfunction(formatter)
+            or inspect.iscoroutinefunction(getattr(formatter, '__call__', None))
+            or inspect.isasyncgenfunction(getattr(formatter, '__call__', None))):
+        raise SourceReadError('source_read.invalid_response_encoder')
+
+
+def _format_response(body: bytes, formatter: Callable[[bytes], bytes] | None) -> bytes:
+    if formatter is None:
+        return body
+    result = formatter(body)  # Trusted pure NONPUBLISHING serialization, never a grant or gate.
+    if inspect.isawaitable(result):
+        close = getattr(result, 'close', None)
+        if not callable(close):
+            close = getattr(result, 'cancel', None)
+        if callable(close):
+            cleanup = close()
+            if inspect.iscoroutine(cleanup):
+                cleanup.close()
+        raise SourceReadError('source_read.invalid_response_encoder')
+    if type(result) is not bytes:
+        raise SourceReadError('source_read.invalid_response_encoder')
+    if len(result) > MAX_FORMATTED_RESPONSE_BYTES:
+        raise SourceReadError('source_read.formatted_response_limit')
+    if not result.endswith(b'\n') or result.count(b'\n') != 1:
+        raise SourceReadError('source_read.invalid_response_frame')
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,10 +115,10 @@ class GoogleReadBroker:
             raise SourceReadError('source_read.invalid_clock')
         return value
 
-    def _global(self, context):
+    def _global(self, context, maximum_projection):
         self._check_tools()
         # EMPTY is deliberately durable even when there will be no candidate rows.
-        for tool in (self._tools.source, self._tools.details, self._tools.summary, self._tools.free_busy):
+        for tool in (self._tools.source, *(getattr(self._tools, level) for level in _projection_levels(maximum_projection))):
             self._security.proposals.authorize_resources(context, tool, (), now=self._now())
 
     @staticmethod
@@ -103,9 +144,10 @@ class GoogleReadBroker:
                 or call.decision.risk_class != descriptor.risk_class):
             raise SourceReadError('source_read.authorization_changed')
 
-    def _levels(self, context, resources):
+    def _levels(self, context, resources, maximum_projection):
         decisions = {}
-        for level in ('details', 'summary', 'free_busy'):
+        levels = _projection_levels(maximum_projection)
+        for level in levels:
             tool = getattr(self._tools, level)
             results = []
             for offset in range(0, max(1, len(resources)), 256):
@@ -129,18 +171,22 @@ class GoogleReadBroker:
                         raise SourceReadError('source_read.invalid_authorization')
                 results.extend(result)
             decisions[level] = results
-        return tuple(next((level for level in ('details', 'summary', 'free_busy')
+        return tuple(next((level for level in levels
                            if decisions[level][index].decision.allowed), None) for index in range(len(resources)))
 
     def read_calendar(self, context: RequestContext, source_id: UUID, *,
-                      chosen_date: date, kind: WindowKind) -> bytes:
+                      chosen_date: date, kind: WindowKind,
+                      maximum_projection: Projection = Projection.DETAILS,
+                      encode_response: Callable[[bytes], bytes] | None = None) -> bytes:
         if self._enabled is not True:
             raise SourceReadError('source_read.disabled')
         if (type(context) is not RequestContext or context.startup_profile is not StartupProfile.FAMILY
                 or type(source_id) is not UUID or not source_id.int
                 or type(chosen_date) is not date or type(kind) is not WindowKind):
             raise SourceReadError('source_read.invalid_request')
-        self._global(context)  # Before protected configuration or secret/provider acquisition.
+        _projection_levels(maximum_projection)
+        _check_formatter(encode_response)  # Invalid async/caller ports never reach configuration/keys/IO.
+        self._global(context, maximum_projection)  # Before protected configuration or secret/provider acquisition.
         kernel = self._security.kernel
         identity = (kernel.registry, kernel.policy, kernel.policy.snapshot)
         spec = self._registry.resolve_spec_current(context.household_id, 'calendar', source_id, now=self._now())
@@ -166,7 +212,7 @@ class GoogleReadBroker:
 
         batch = adapter.read_window(window, budget=budget, before_read=before_read)
         resources = tuple(classify_event_resource(source, event) for event in batch.events)
-        levels = self._levels(context, resources)
+        levels = self._levels(context, resources, maximum_projection)
         items = []
         mapping = {'details': Projection.DETAILS, 'summary': Projection.SUMMARY, 'free_busy': Projection.FREEBUSY}
         for event, level in zip(batch.events, levels):
@@ -178,9 +224,10 @@ class GoogleReadBroker:
                     row.get('title'), row.get('description'), row.get('location')))
         result = CalendarRead(source_id, uuid4(), self._now(), spec.interpretation.calendar_timezone,
                               window, tuple(items))
-        encoded = encode_read_response(result, max_output_bytes=limits.max_output_bytes)
-        # All provider IO AND encoding precede this final durable publication gate.
-        if self._levels(context, resources) != levels:
+        body = encode_read_response(result, max_output_bytes=limits.max_output_bytes)
+        encoded = _format_response(body, encode_response)
+        # ALL provider IO, inner encoding AND optional complete-frame formatting precede the final gate.
+        if self._levels(context, resources, maximum_projection) != levels:
             raise SourceReadError('source_read.authorization_changed')
         self._source_gate(context, spec)
         if (kernel.registry is not identity[0] or kernel.policy is not identity[1]
