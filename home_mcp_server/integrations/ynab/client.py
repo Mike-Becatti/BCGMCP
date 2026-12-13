@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from http.client import HTTPException
 import json
 import math
 import os
@@ -18,6 +19,17 @@ from ...tool_errors import ToolError
 
 API_URL = "https://api.ynab.com/v1"
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _finite_float(value: str) -> float:
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError("Non-finite JSON number.")
+    return result
+
+
+def _reject_constant(value: str) -> None:
+    raise ValueError("Non-finite JSON constant.")
 
 
 def configured_pat() -> str:
@@ -112,11 +124,12 @@ class YnabReadClient:
         )
         try:
             with self._opener.open(request, timeout=self._settings.timeout_seconds) as response:
-                payload = json.loads(response.read().decode("utf-8"))
+                payload = json.loads(response.read().decode("utf-8"),
+                                     parse_float=_finite_float, parse_constant=_reject_constant)
         except HTTPError as exc:
             exc.close()
             raise UpstreamError(f"YNAB API returned HTTP {exc.code}; response details suppressed.") from None
-        except (URLError, TimeoutError, OSError):
+        except (URLError, TimeoutError, OSError, HTTPException):
             raise UpstreamError("YNAB API is unavailable; request details suppressed.") from None
         except (ValueError, UnicodeDecodeError):
             raise UpstreamError("YNAB API returned invalid JSON.") from None
