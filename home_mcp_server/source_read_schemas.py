@@ -35,10 +35,10 @@ def _content(value: str | None, maximum: int) -> None:
         raise ReadSpecError("source_read.invalid_content")
 
 
-def encode_read_response(value: CalendarRead | DeviceRead | ReadNavigation | ConnectionStatus | ManualGuide | GoogleSourceView,
+def encode_read_response(value: CalendarRead | DeviceRead | ReadNavigation | ConnectionStatus | ManualGuide | GoogleSourceView | DeviceSourceView,
                          *, max_output_bytes: int = MAX_OUTPUT_BYTES) -> bytes:
     """No arbitrary mapping accepted; cap UTF-8 bytes before MCP duplication."""
-    if (type(value) not in {CalendarRead, DeviceRead, ReadNavigation, ConnectionStatus, ManualGuide, GoogleSourceView}
+    if (type(value) not in {CalendarRead, DeviceRead, ReadNavigation, ConnectionStatus, ManualGuide, GoogleSourceView, DeviceSourceView}
             or type(max_output_bytes) is not int or not 1 <= max_output_bytes <= MAX_OUTPUT_BYTES):
         raise ReadSpecError("source_read.invalid_response")
     chunks, size = [], 0
@@ -50,6 +50,49 @@ def encode_read_response(value: CalendarRead | DeviceRead | ReadNavigation | Con
             raise ReadSpecError("source_read.output_limit")
         chunks.append(encoded)
     return b"".join(chunks)
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceSourceChoice:
+    """Already dual-authorized source/binding pair; never a grant."""
+    source_id: UUID
+    id: UUID
+    label: str
+    allowed_operations: tuple[str, ...] = ('entity.read_state',)
+
+    def __post_init__(self):
+        _id(self.source_id); _id(self.id); canonical_text(self.label, 128)
+        if (type(self.allowed_operations) is not tuple
+                or len(self.allowed_operations) != 1
+                or type(self.allowed_operations[0]) is not str
+                or self.allowed_operations != ('entity.read_state',)):
+            raise ReadSpecError('source_read.invalid_device_choice')
+
+    def to_json(self) -> dict:
+        return {'source_id': _id(self.source_id), 'id': _id(self.id), 'label': self.label,
+            'allowed_operations': list(self.allowed_operations)}
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceSourceView:
+    read_context: UUID
+    as_of: datetime
+    devices: tuple[DeviceSourceChoice, ...]
+
+    def __post_init__(self):
+        _id(self.read_context); _utc(self.as_of)
+        if self.as_of.utcoffset().total_seconds() != 0:
+            raise ReadSpecError('source_read.invalid_time')
+        if (type(self.devices) is not tuple or len(self.devices) > 256
+                or any(type(device) is not DeviceSourceChoice for device in self.devices)):
+            raise ReadSpecError('source_read.invalid_device_view')
+        pairs=tuple((str(device.source_id),str(device.id)) for device in self.devices)
+        if len(set(pairs)) != len(pairs) or pairs != tuple(sorted(pairs)):
+            raise ReadSpecError('source_read.invalid_device_view')
+
+    def to_json(self) -> dict:
+        return {'schema_version': 1, 'read_context': _id(self.read_context), 'as_of': _utc(self.as_of),
+            'devices': [device.to_json() for device in self.devices], 'page': {'state': 'complete'}}
 
 
 @dataclass(frozen=True, slots=True)

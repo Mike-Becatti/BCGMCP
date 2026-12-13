@@ -11,6 +11,7 @@ from home_mcp_server.source_read_schemas import (
     CalendarItem, CalendarRead, ConnectionStatus, DeviceRead, ManualGuide,
     NavigationEntry, Projection, ReadNavigation, encode_read_response,
     GoogleSourceChoice, GoogleSourceView,
+    DeviceSourceChoice, DeviceSourceView,
 )
 
 NOW = datetime(2026, 1, 3, 10, tzinfo=timezone.utc)
@@ -23,6 +24,34 @@ def response(items=()):
 
 
 class ReadSchemaTests(unittest.TestCase):
+    def test_device_source_view_closed_sorted_pairs_and_exact_read_operation(self):
+        first=DeviceSourceChoice(UUID(int=1),UUID(int=2),'Protected light')
+        second=replace(first,source_id=UUID(int=3))
+        view=DeviceSourceView(UUID(int=4),NOW,(first,second))
+        result=json.loads(encode_read_response(view))
+        self.assertEqual(set(result),{'schema_version','read_context','as_of','devices','page'})
+        self.assertEqual(result['page'],{'state':'complete'})
+        self.assertEqual(set(result['devices'][0]),{'source_id','id','label','allowed_operations'})
+        self.assertEqual(result['devices'][0]['allowed_operations'],['entity.read_state'])
+        for devices in ((first,first),(second,first),[first]):
+            with self.assertRaises(ReadSpecError):replace(view,devices=devices)
+        for operations in ([],('entity.read_state','light.turn_on'),('light.turn_on',),()):
+            with self.assertRaises(ReadSpecError):replace(first,allowed_operations=operations)
+        with self.assertRaises(TypeError):DeviceSourceChoice(UUID(int=1),UUID(int=2),'Light',status='on')
+
+    def test_device_metadata_bounds_handles_labels_and_utc(self):
+        choice=DeviceSourceChoice(UUID(int=1),UUID(int=2),'Light')
+        view=DeviceSourceView(UUID(int=3),NOW,(choice,))
+        for changes in ({'source_id':UUID(int=0)},{'id':'opaque'},{'label':' light'}, {'label':'x'*129}):
+            with self.assertRaises(ReadSpecError):replace(choice,**changes)
+        with self.assertRaises(ReadSpecError):replace(view,as_of=NOW.astimezone(timezone(timedelta(hours=1))))
+        choices=tuple(replace(choice,id=UUID(int=n)) for n in range(1,258))
+        with self.assertRaises(ReadSpecError):replace(view,devices=choices)
+        self.assertEqual(json.loads(encode_read_response(replace(view,devices=())))['devices'],[])
+        raw=encode_read_response(view)
+        self.assertEqual(encode_read_response(view,max_output_bytes=len(raw)),raw)
+        with self.assertRaises(ReadSpecError):encode_read_response(view,max_output_bytes=len(raw)-1)
+
     def test_freebusy_omits_content_and_rejects_accidental_higher_projection(self):
         item = CalendarItem(UUID(int=3), Projection.FREEBUSY, SPAN, True)
         result = json.loads(encode_read_response(response((item,))))

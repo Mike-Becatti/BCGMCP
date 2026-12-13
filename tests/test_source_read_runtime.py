@@ -22,10 +22,282 @@ from home_mcp_server.source_read_rpc_schema import SOURCE_READ_METHODS
 from . import test_source_read_broker as broker_fixture
 from .test_source_read_broker import event, page
 from .security.test_durable_security import KEY, make_store
+from . import test_ha_read_broker as ha_fixture
+from home_mcp_server.ha_read_rpc_schema import HA_SOURCE_READ_METHODS
+from uuid import uuid4
 
 
 FACTORY='home_mcp_server.security.factories:create_mcp_security_runtime'
 VIEW='home/sources/google/view'
+
+
+class HaSourceRuntimeTests(unittest.TestCase):
+    def setUp(self):
+        self.system_root=os.environ.get('SystemRoot')
+        self.fixture=ha_fixture.HaReadBrokerTests('runTest');self.fixture.setUp();self.addCleanup(self.fixture.doCleanups)
+        f=self.fixture
+        self.reference=SecretReference('mounted-versioned','public-ha-runtime',1,
+            owner_principal_id=f.spec.binding.account.credential.owner_principal_id)
+        f.spec=replace(f.spec,binding=replace(f.spec.binding,account=replace(f.spec.binding.account,
+            credential=self.reference)))
+        self.directory=Path(f.temp.name);self.key_file=self.directory/'runtime-key';self.key_file.write_bytes(KEY)
+        self.policy_file=self.directory/'runtime-policy.json';self.secret_reads=[]
+        def secret_read(path,**kwargs):
+            self.secret_reads.append(path)
+            return json.dumps({'schema_version':1,'active':True,'reference':{
+                'provider':self.reference.provider,'opaque_id':self.reference.opaque_id,'version':1,
+                'owner_principal_id':str(self.reference.owner_principal_id),'service_account_id':None},
+                'value_base64':base64.b64encode(b'public-synthetic-token').decode()}).encode()
+        self.enterContext(patch('home_mcp_server.security.mounted_secrets.read_protected_linux_file',side_effect=secret_read))
+        self.environment={'HOME_MCP_PROFILE':'family','HOME_MCP_SECURITY_POLICY_FILE':str(self.policy_file),
+            'HOME_MCP_SECURITY_CONTEXT_KEY_FILE':str(self.key_file),
+            'HOME_MCP_SOURCE_READ_SPEC_FILE':'/secure/public-source.json',
+            'HOME_MCP_MOUNTED_SECRET_ROOT':'/secure/public-secrets'}
+        self.enterContext(patch.dict(os.environ,self.environment,clear=True))
+        self.load()
+
+    def load(self, google=False, ha=True, normal=False):
+        os.environ['HOME_MCP_GOOGLE_READS']='read-only' if google else 'off'
+        os.environ['HOME_MCP_HA_READS']='read-only' if ha else 'off'
+        task={'HOME_MCP_TRELLO_API_KEY':'synthetic','HOME_MCP_TRELLO_TOKEN':'synthetic',
+            'HOME_MCP_TRELLO_BOARD_SHORT_LINK':'ExampleB','HOME_MCP_TRELLO_ACCESS':'read-write',
+            'HOME_MCP_TODOIST_TOKEN':'x'*30,'HOME_MCP_TODOIST_PROJECT_ID':'projectsynthetic',
+            'HOME_MCP_TODOIST_ACCESS':'read-write'}
+        for key,value in task.items():
+            if normal:os.environ[key]=value
+            else:os.environ.pop(key,None)
+        source=SourceReadRuntime('/secure/public-source.json','/secure/public-secrets',
+            google_enabled=google,ha_enabled=ha)
+        ordinary=runtime_module._family_bindings()
+        descriptors=[binding.descriptor for binding in (*ordinary.values(),*source.bindings.values())]
+        def descriptor(d):
+            value={key:getattr(d,key) for key in ('descriptor_id','descriptor_version','tool_name','operation',
+                'resource_type','connector_audience','risk_class','requires_prepared_mutation')}
+            value['action']=d.action.value
+            if d.target_resolver is reject_single_target_resolution:value['target_scope']='server_resources'
+            else:value['resource_id']='synthetic-static'
+            return value
+        f=self.fixture
+        def member(m):
+            return {'principal_id':str(m.principal_id),'membership_id':str(m.membership_id),'login':m.login,
+                'display_name':m.display_name,'role':m.role.value,'session_version':1,'active':True,
+                'tailscale_subject':m.tailscale_subject,'tailscale_login':m.tailscale_login}
+        def rule(r):
+            return {'id':str(r.rule_id),'effect':r.effect.value,'action':r.action.value,'operation':r.operation,
+                'resource_type':r.resource_type,'principal_id':str(r.principal_id),'collection_id':r.collection_id,
+                'resource_id':r.resource_id,'ownership_scope':r.ownership_scope.value}
+        self.policy={'household':{'id':str(f.config.household_id),'name':'Public runtime household','policy_version':1},
+            'members':[member(m) for m in f.config.members],'descriptors':[descriptor(d) for d in descriptors],
+            'rules':[rule(r) for r in f.rules] if ha else []}
+        self.policy_file.write_text(json.dumps(self.policy),encoding='utf-8')
+        self.database=self.directory/('actual-runtime-'+str(uuid4())+'.sqlite3')
+        self.runtime=runtime_module.load_family_runtime(FACTORY,str(self.database))
+        self.store=make_store(self.database,load_factory_config(self.policy_file))
+        self.context=self.store.context_for_login(f.config.members[0].login,now=datetime.now(timezone.utc))
+
+    def params(self,**arguments):
+        envelope=HmacContextEnvelopeCodec(KEY).mint(self.context,audience=DISPATCHER_AUDIENCE,
+            now=datetime.now(timezone.utc),lifetime=timedelta(minutes=5))
+        return arguments|{'_meta':{REQUEST_CONTEXT_META_KEY:envelope}}
+
+    def message(self,method='home/sources/home_assistant/view',params=None,identifier='Café🙂'):
+        return {'jsonrpc':'2.0','id':identifier,'method':method,'params':self.params() if params is None else params}
+
+    def invoke(self,method='home/sources/home_assistant/view',params=None):
+        reply=server._dispatch(self.message(method,params),self.runtime)
+        return json.loads(reply.frame) if hasattr(reply,'frame') else reply
+
+    def test_actual_four_mode_groups_and_configured_catalog_counts(self):
+        for normal in (False,True):
+            for google,ha,count in ((False,False,0),(True,False,4),(False,True,2),(True,True,6)):
+                with self.subTest(normal=normal,google=google,ha=ha):
+                    self.load(google,ha,normal)
+                    self.assertEqual(len(self.runtime.registry.list()),count+(23 if normal else 0))
+                    self.assertEqual(len(self.runtime.rpc_bindings),count)
+                    self.assertIs(self.runtime.security.kernel.registry,self.runtime.registry)
+                    for binding in self.runtime.rpc_bindings.values():
+                        self.assertIs(binding.descriptor,self.runtime.registry.require(binding.descriptor.tool_name))
+                    with self.store._connect() as db:
+                        rows=db.execute("SELECT static_resource_id FROM tool_descriptors WHERE tool_name LIKE 'home_ha_%'").fetchall()
+                    self.assertTrue(all(row[0] is None for row in rows))
+        self.assertEqual(self.fixture.config_reads,[]);self.assertEqual(self.secret_reads,[])
+
+    def test_real_ha_handlers_metadata_state_and_hidden_legacy(self):
+        f=self.fixture
+        result=self.invoke()['result'];self.assertEqual(result['devices'][0]['id'],str(f.target.id))
+        self.assertEqual(self.secret_reads,[]);self.assertEqual(f.sessions,[])
+        result=self.invoke('home/sources/home_assistant/read_state',self.params(
+            source_id=str(f.spec.binding.source_id),binding_id=str(f.target.id)))['result']
+        self.assertEqual(result['reported_state'],'on');self.assertEqual(len(f.sessions),2)
+        self.assertEqual(len(f.rest),1);self.assertEqual(len(self.secret_reads),1)
+        self.assertEqual(self.runtime.catalog(),[])
+        for method,binding in self.runtime.rpc_bindings.items():
+            for name in (method,binding.descriptor.tool_name):
+                response=server._dispatch(self.message('tools/call',{'name':name,'arguments':{}}),self.runtime)
+                self.assertTrue(response['result']['isError'])
+                owner=server._dispatch(self.message('tools/call',{'name':name,'arguments':{}}),server.HomeClients())
+                self.assertTrue(owner['result']['isError'])
+        self.assertEqual(len(f.rest),1)
+
+    def test_ha_closed_pair_context_ids_notifications_and_disabled_no_io(self):
+        for method in HA_SOURCE_READ_METHODS:
+            for params in ({},{'_meta':{REQUEST_CONTEXT_META_KEY:'forged'}}):self.assertIn('error',self.invoke(method,params))
+            self.assertEqual(self.invoke(method,self.params(read_context=str(uuid4())))['error']['code'],-32602)
+            notification=self.message(method);notification.pop('id');self.assertIsNone(server._dispatch(notification,self.runtime))
+            for identifier in (None,True,1.5,2**53):
+                self.assertEqual(server._dispatch(self.message(method,identifier=identifier),self.runtime)['error']['code'],-32600)
+        self.assertIn('error',self.invoke('home/sources/home_assistant/read_state',self.params(
+            source_id=str(self.fixture.spec.binding.source_id),binding_id=str(uuid4()))))
+        self.load(ha=False)
+        self.assertEqual(self.invoke()['error']['code'],-32601)
+        self.assertEqual(self.secret_reads,[]);self.assertEqual(self.fixture.sessions,[])
+
+    def test_ha_final_frame_revocation_and_actual_audit_fault_zero_publication(self):
+        original=server.make_source_rpc_encoder
+        def wrapping(identifier):
+            encoder=original(identifier)
+            def encode(body):
+                frame=encoder(body)
+                with self.store._connect() as db:db.execute('UPDATE sessions SET revoked_at=? WHERE id=?',
+                    (datetime.now(timezone.utc).isoformat(),str(self.context.session_id)))
+                return frame
+            return encode
+        with patch.object(server,'make_source_rpc_encoder',side_effect=wrapping):
+            response=self.invoke()
+        self.assertNotIn('result',response);self.assertEqual(response['error']['data'],{'source_read_error':'forbidden'})
+        self.assertEqual(self.secret_reads,[]);self.assertEqual(self.fixture.sessions,[])
+        self.load()
+        def fault_wrapper(identifier):
+            encoder=original(identifier)
+            def encode(body):
+                frame=encoder(body)
+                with self.store._connect() as db:db.execute("CREATE TRIGGER ha_audit_fault BEFORE INSERT ON audit_events BEGIN SELECT RAISE(ABORT,'public fault'); END")
+                return frame
+            return encode
+        with patch.object(server,'make_source_rpc_encoder',side_effect=fault_wrapper):response=self.invoke()
+        self.assertNotIn('result',response);self.assertEqual(response['error']['data'],{'source_read_error':'unavailable'})
+
+    def test_ha_binary_one_frame_and_preparation_revocation_before_handler(self):
+        class CountBuffer(io.BytesIO):
+            def __init__(self):super().__init__();self.calls=[]
+            def write(self,value):self.calls.append(value);return super().write(value)
+        sink=CountBuffer();output=io.TextIOWrapper(sink,encoding='utf-8',newline='\r\n')
+        server.serve(io.StringIO(json.dumps(self.message())+'\n'),output,self.runtime)
+        self.assertEqual(len(sink.calls),1);self.assertEqual(sink.getvalue().count(b'\n'),1)
+        self.assertNotIn(b'\r',sink.getvalue());self.assertEqual(json.loads(sink.getvalue())['id'],'Café🙂');output.detach()
+        outer=self
+        class RevokingSink:
+            buffer=CountBuffer()
+            def flush(self):
+                with outer.store._connect() as db:db.execute('UPDATE sessions SET revoked_at=? WHERE id=?',
+                    (datetime.now(timezone.utc).isoformat(),str(outer.context.session_id)))
+        sink=RevokingSink()
+        server.serve(io.StringIO(json.dumps(self.message())+'\n'),sink,self.runtime)
+        self.assertNotIn('result',json.loads(sink.buffer.getvalue()))
+        self.assertEqual(self.secret_reads,[]);self.assertEqual(self.fixture.sessions,[])
+
+    def test_modes_floor_group_subsets_clone_and_flag_selection_fail_closed(self):
+        for value in ('','READ-ONLY',' read-only','false'):
+            with patch.dict(os.environ,{'HOME_MCP_HA_READS':value}):
+                with self.assertRaises(ValueError):runtime_module.load_family_runtime(FACTORY,str(self.directory/'invalid.sqlite3'))
+        with patch('home_mcp_server.source_read_runtime.sys.version_info',(3,10)):
+            with self.assertRaises(ValueError):SourceReadRuntime('/secure/public.json','/secure/secrets',google_enabled=False,ha_enabled=True)
+        from home_mcp_server.source_read_runtime import RpcReadBinding
+        method,binding=next(iter(self.runtime.rpc_bindings.items()))
+        with self.assertRaises(ValueError):replace(self.runtime,rpc_bindings={method:binding})
+        with self.assertRaises(ValueError):RpcReadBinding(method,replace(binding.descriptor,connector_audience='calendar'),binding.handler)
+        with self.assertRaises(ValueError):replace(self.runtime,rpc_bindings={**self.runtime.rpc_bindings,
+            method:replace(binding,descriptor=replace(binding.descriptor))})
+        wrong=SourceReadRuntime('/secure/public.json','/secure/secrets',google_enabled=True,ha_enabled=False)
+        with patch('home_mcp_server.source_read_runtime.SourceReadRuntime',return_value=wrong):
+            with self.assertRaises(ValueError):runtime_module.load_family_runtime(FACTORY,str(self.directory/'wrong-mode.sqlite3'))
+
+    def test_real_shared_registry_and_credential_store_composition(self):
+        from home_mcp_server.source_read_broker import GoogleReadBroker
+        from home_mcp_server.ha_read_broker import HomeAssistantReadBroker
+        observed=[]
+        def google(*args,**kwargs):observed.append(('google',args));return GoogleReadBroker(*args,**kwargs)
+        def ha(*args,**kwargs):observed.append(('ha',args));return HomeAssistantReadBroker(*args,**kwargs)
+        with patch('home_mcp_server.source_read_broker.GoogleReadBroker',side_effect=google),patch(
+                'home_mcp_server.ha_read_broker.HomeAssistantReadBroker',side_effect=ha):
+            self.load(google=True,ha=True)
+        self.assertEqual([name for name,_ in observed],['google','ha'])
+        for index in (0,1,2):self.assertIs(observed[0][1][index],observed[1][1][index])
+        self.assertIs(observed[0][1][0],self.runtime.security)
+        self.assertEqual(self.fixture.config_reads,[]);self.assertEqual(self.secret_reads,[])
+
+    def test_fresh_process_optional_import_matrix_including_actual_ha_error_path(self):
+        script=r'''
+import importlib.abc,io,json,os,sys
+payload=json.loads(sys.stdin.read());forbidden=set(payload['forbidden']);attempts=[]
+class Guard(importlib.abc.MetaPathFinder):
+    def find_spec(self,fullname,path=None,target=None):
+        if fullname.split('.')[0] in forbidden:
+            attempts.append(fullname);raise ImportError('Blocked optional dependency')
+sys.meta_path.insert(0,Guard())
+from home_mcp_server import server
+if payload['owner']:
+    sys.stdin=io.StringIO('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"ping","params":{}}\n')
+    output=io.StringIO();sys.stdout=output;server.main();sys.stdout=sys.__stdout__
+    assert len(output.getvalue().splitlines())==2
+    count=0
+else:
+    runtime=server.load_family_runtime(os.environ['HOME_MCP_SECURITY_FACTORY'],os.environ['HOME_MCP_SECURITY_DATABASE'])
+    count=len(runtime.rpc_bindings);assert count==payload['expected']
+    for method in ('initialize','ping'):
+        reply=server._dispatch({'jsonrpc':'2.0','id':1,'method':method,'params':{}},runtime)
+        assert 'result' in reply
+    if payload.get('message'):
+        reply=server._dispatch(payload['message'],runtime)
+        response=json.loads(reply.frame)
+        assert 'result' not in response and response['error']['data']=={'source_read_error':'unavailable'}
+assert not attempts,attempts
+print(json.dumps({'count':count,'forbidden_attempts':attempts,'error_path':bool(payload.get('message'))}))
+'''
+        for owner,google,ha in ((True,False,False),(False,False,False),(False,True,False),(False,False,True)):
+            with self.subTest(owner=owner,google=google,ha=ha):
+                self.load(google=google,ha=ha)
+                environment=os.environ.copy()
+                if self.system_root:environment['SystemRoot']=self.system_root
+                environment['HOME_MCP_PROFILE']='owner' if owner else 'family'
+                environment['HOME_MCP_SECURITY_FACTORY']=FACTORY
+                environment['HOME_MCP_SECURITY_DATABASE']=str(self.database)
+                forbidden=['icalendar','dateutil'] if ha else ['websockets'] if google else ['icalendar','dateutil','websockets']
+                payload={'owner':owner,'forbidden':forbidden,'expected':4 if google else 2 if ha else 0,
+                    'message':self.message() if ha else self.message(VIEW) if google else None}
+                process=subprocess.run([sys.executable,'-B','-Werror','-c',script],input=json.dumps(payload).encode(),
+                    capture_output=True,timeout=20,env=environment)
+                self.assertEqual(process.returncode,0,process.stderr.decode(errors='replace'))
+                self.assertEqual(json.loads(process.stdout)['forbidden_attempts'],[])
+
+    def test_actual_ha_subprocess_binary_source_frame(self):
+        script="""import io,json,sys
+from tests.test_source_read_runtime import HaSourceRuntimeTests
+from home_mcp_server.server import serve
+t=HaSourceRuntimeTests();t.setUp()
+try:serve(io.StringIO(json.dumps(t.message())+'\\n'),sys.stdout,t.runtime)
+finally:t.doCleanups()
+"""
+        environment=os.environ.copy()
+        if self.system_root:environment['SystemRoot']=self.system_root
+        process=subprocess.run([sys.executable,'-B','-Werror','-c',script],capture_output=True,timeout=20,env=environment)
+        self.assertEqual(process.returncode,0,process.stderr.decode(errors='replace'))
+        self.assertEqual(process.stdout.count(b'\n'),1);self.assertNotIn(b'\r',process.stdout)
+        response=json.loads(process.stdout)
+        self.assertEqual(response['id'],'Café🙂');self.assertEqual(set(response),{'jsonrpc','id','result'})
+        self.assertIn('devices',response['result']);self.assertNotIn('content',response['result'])
+
+    def test_ha_provider_then_current_session_revocation_returns_no_state(self):
+        f=self.fixture
+        def hook(name):
+            if name=='rest':
+                with self.store._connect() as db:db.execute('UPDATE sessions SET revoked_at=? WHERE id=?',
+                    (datetime.now(timezone.utc).isoformat(),str(self.context.session_id)))
+        f.hook=hook
+        response=self.invoke('home/sources/home_assistant/read_state',self.params(
+            source_id=str(f.spec.binding.source_id),binding_id=str(f.target.id)))
+        self.assertNotIn('result',response);self.assertEqual(response['error']['data'],{'source_read_error':'forbidden'})
+        self.assertEqual(len(f.sessions),1);self.assertEqual(len(f.rest),1)
 
 
 class SourceReadRuntimeTests(unittest.TestCase):

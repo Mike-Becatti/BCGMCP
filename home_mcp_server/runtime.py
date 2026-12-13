@@ -158,11 +158,11 @@ class ServerRuntime:
         copied = dict(self.bindings)
         rpc = dict(self.rpc_bindings)
         if rpc:
-            from .source_read_runtime import RpcReadBinding
-            from .source_read_rpc_schema import SOURCE_READ_METHODS
+            from .source_read_runtime import RpcReadBinding, SOURCE_RPC_GROUPS
             if any(type(b) is not RpcReadBinding or name != b.method for name, b in rpc.items()):
                 raise ValueError("Invalid source RPC bindings.")
-            if set(rpc) != set(SOURCE_READ_METHODS):
+            if frozenset(rpc) not in {SOURCE_RPC_GROUPS[0], SOURCE_RPC_GROUPS[1],
+                    SOURCE_RPC_GROUPS[0] | SOURCE_RPC_GROUPS[1]}:
                 raise ValueError("Every source RPC requires a real binding.")
         rpc_names = {b.descriptor.tool_name for b in rpc.values()}
         if len(rpc_names) != len(rpc) or set(copied) & (set(rpc) | rpc_names):
@@ -204,20 +204,26 @@ def load_family_runtime(factory_path: str | None, database_value: str | None) ->
     mode = os.environ.get('HOME_MCP_GOOGLE_READS', 'off')
     if mode not in {'off', 'read-only'}:
         raise ValueError('HOME_MCP_GOOGLE_READS must be off or read-only.')
+    ha_mode = os.environ.get('HOME_MCP_HA_READS', 'off')
+    if ha_mode not in {'off', 'read-only'}:
+        raise ValueError('HOME_MCP_HA_READS must be off or read-only.')
     source = None
-    if mode == 'read-only':
+    if mode == 'read-only' or ha_mode == 'read-only':
         from .security.factories import create_mcp_security_runtime
         if factory is not create_mcp_security_runtime:
-            raise ValueError('Google reads require the canonical security factory.')
-        from .source_read_runtime import SourceReadRuntime
+            raise ValueError('Source reads require the canonical security factory.')
+        from .source_read_runtime import SourceReadRuntime, selected_source_methods
         spec_file = os.environ.get('HOME_MCP_SOURCE_READ_SPEC_FILE')
         secret_root = os.environ.get('HOME_MCP_MOUNTED_SECRET_ROOT')
         if not spec_file or not secret_root:
-            raise ValueError('Google reads require fixed protected source and credential paths.')
+            raise ValueError('Source reads require fixed protected source and credential paths.')
         try:
-            source = SourceReadRuntime(spec_file, secret_root)
+            source = SourceReadRuntime(spec_file, secret_root, google_enabled=mode == 'read-only',
+                ha_enabled=ha_mode == 'read-only')
+            if frozenset(source.bindings) != selected_source_methods(mode == 'read-only', ha_mode == 'read-only'):
+                raise ValueError('Source selection mismatch.')
         except (PermissionError, ValueError, TypeError):
-            raise ValueError('Google read protected paths are invalid.') from None
+            raise ValueError('Source read configuration is invalid.') from None
     database_path = _security_database(database_value)
     bindings = _family_bindings()
     rpc_bindings = source.bindings if source is not None else {}

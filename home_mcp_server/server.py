@@ -25,6 +25,12 @@ from .task_rpc import TASK_RPC_SCHEMAS, validate_rpc_identifiers
 from .source_read_rpc_schema import (SOURCE_READ_METHODS, SourceReadRpcSchemaError,
     make_source_rpc_encoder, parse_source_read_arguments, encode_source_rpc_error,
     encode_source_rpc_standard_error)
+from .ha_read_rpc_schema import HA_SOURCE_READ_METHODS, parse_ha_source_read_arguments
+
+SOURCE_RPC_PREFIXES = ('home/sources/google/', 'home/sources/home_assistant/')
+SOURCE_LEGACY_NAMES = frozenset(SOURCE_READ_METHODS) | frozenset(HA_SOURCE_READ_METHODS) | {
+    'home_google_source_view', 'home_google_read_freebusy', 'home_google_read_summary',
+    'home_google_read_details', 'home_ha_instance_view', 'home_ha_entity_read_state'}
 
 if TYPE_CHECKING:
     from .integrations.ynab.client import YnabReadClient
@@ -169,7 +175,7 @@ def serve(
             if not isinstance(message, dict):
                 raise ValueError("JSON-RPC message must be an object.")
             request_id = message.get("id")
-            if (isinstance(message.get('method'), str) and message['method'].startswith('home/sources/google/')
+            if (isinstance(message.get('method'), str) and message['method'].startswith(SOURCE_RPC_PREFIXES)
                     and 'id' in message):
                 try:
                     make_source_rpc_encoder(request_id)
@@ -222,7 +228,7 @@ def _dispatch(
 
     if "id" not in message:
         return None
-    if method.startswith('home/sources/google/'):
+    if method.startswith(SOURCE_RPC_PREFIXES):
         try:
             encoder = make_source_rpc_encoder(request_id)
         except SourceReadRpcSchemaError:
@@ -280,6 +286,8 @@ def _dispatch(
             tools.extend(copy.deepcopy(todoist_tools))
         return _jsonrpc_result(request_id, {"tools": tools})
     if method == "tools/call":
+        if isinstance(params, dict) and isinstance(params.get('name'), str) and params['name'] in SOURCE_LEGACY_NAMES:
+            return _jsonrpc_result(request_id, _tool_error('Access denied.'))
         if isinstance(client, ServerRuntime):
             return _jsonrpc_result(request_id, _secure_tool_call(client, params))
         if not isinstance(params, dict) or not isinstance(params.get("name"), str):
@@ -322,7 +330,8 @@ def _secure_source_rpc(runtime, method, params, request_id, encoder):
     except (RpcError, ValueError):
         return _EncodedSourceReply(encode_source_rpc_error(request_id, 'invalid_request'))
     try:
-        parsed = parse_source_read_arguments(method, {k: v for k, v in params.items() if k != '_meta'})
+        parser = parse_ha_source_read_arguments if method in HA_SOURCE_READ_METHODS else parse_source_read_arguments
+        parsed = parser(method, {k: v for k, v in params.items() if k != '_meta'})
     except SourceReadRpcSchemaError:
         return _EncodedSourceReply(encode_source_rpc_standard_error(request_id, -32602))
     try:
@@ -336,11 +345,17 @@ def _secure_source_rpc(runtime, method, params, request_id, encoder):
         from .source_read_registry import SourceRegistryError
         from .security.mounted_secrets import MountedSecretError
         from .source_read_bindings import ReadSpecError
-        from .source_read_broker import SourceReadError
         from .security.source_access import SourceAccessError
-        from .integrations.calendar.models import CalendarError
+        if method in HA_SOURCE_READ_METHODS:
+            from .ha_read_broker import HaReadError
+            from .integrations.home_assistant.models import HAError
+            provider_errors = (HaReadError, HAError)
+        else:
+            from .source_read_broker import SourceReadError
+            from .integrations.calendar.models import CalendarError
+            provider_errors = (SourceReadError, CalendarError)
         kind = ('unavailable' if isinstance(error, (SourceRegistryError, MountedSecretError,
-                    ReadSpecError, SourceReadError, SourceAccessError, CalendarError))
+                    ReadSpecError, SourceAccessError) + provider_errors)
                 else 'forbidden' if isinstance(error, PermissionError) else 'unavailable')
     return _EncodedSourceReply(encode_source_rpc_error(request_id, kind))
 
@@ -403,6 +418,8 @@ def _secure_tool_call(runtime: ServerRuntime, params: Any) -> dict[str, Any]:
         raise RpcError(-32602, "tools/call requires a tool name.")
     if set(params) - {"name", "arguments", "_meta"}:
         raise RpcError(-32602, "Invalid tools/call parameters.")
+    if params['name'] in SOURCE_LEGACY_NAMES:
+        return _tool_error('Access denied.')
     now = datetime.now(timezone.utc)
     context = _verified_context(runtime, params, now)
     name = params["name"]
