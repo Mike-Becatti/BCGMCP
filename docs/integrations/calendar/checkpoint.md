@@ -1,0 +1,122 @@
+# Calendar owned-path handoff
+
+Disposition: narrow R-CAL3 remediation candidate, pending re-review.
+No activation/deployment.
+
+Compatibility revision: local main c956d002af8f0034eba889c15038b37fbafd4cba plus
+only the new files below. Initial local base f5a8b3d2f2bb28d7f174bf305569429cf046680d;
+reused canonical security contracts unchanged across that move. Remote default
+main independently queried at a77a75c7bc0d181768c8be8766b549e468c89402. Calendar
+source remains uncommitted, unpushed and unmerged. Core owns review and Git.
+Deployed calendar revision: not verified, never activated by Calendar.
+
+## Exact new file manifest
+
+```text
+home_mcp_server/integrations/calendar/__init__.py
+home_mcp_server/integrations/calendar/models.py
+home_mcp_server/integrations/calendar/transport.py
+home_mcp_server/integrations/calendar/google.py
+home_mcp_server/integrations/calendar/caldav.py
+home_mcp_server/integrations/calendar/projection.py
+home_mcp_server/integrations/calendar/deduplication.py
+home_mcp_server/integrations/calendar/mutations.py
+home_mcp_server/integrations/calendar/ics.py
+home_mcp_server/integrations/calendar/recurrence.py
+tests/integrations/calendar/__init__.py
+tests/integrations/calendar/test_google.py
+tests/integrations/calendar/test_caldav.py
+tests/integrations/calendar/test_projection.py
+tests/integrations/calendar/test_deduplication.py
+tests/integrations/calendar/test_mutations.py
+tests/integrations/calendar/test_ics.py
+docs/integrations/calendar/README.md
+docs/integrations/calendar/dependency-request.md
+docs/integrations/calendar/checkpoint.md
+```
+
+No shared runtime, RPC, policy, security, schema, root/PWA dependency, frontend,
+existing feature or held smoke paths were edited. No source/account grants,
+credential search, account connection, public webhook, network scan, provider read
+or write was performed. Provider endpoint URLs in documentation are public;
+fixture accounts/members/IDs are synthetic.
+
+## Actual validation and limits
+
+65 tests pass under Core's isolated calendar virtual environment, selected by the
+six exact module names in README. No global discovery. This validates fake transports,
+model bounds, existing canonical policy projection, conservative deduplication,
+immutable update/delete plans, and real-library bounded ICS/recurrence behavior.
+It does not prove live OAuth, iCloud discovery, arbitrary RFC5545 support,
+dispatcher wiring, source credential isolation,
+persistence, registration or execution of mutations.
+
+Windows sandbox process launch failed32; the ordinary escalation mechanism
+succeeded. Standalone Python/Azure CLI runtimes lacked tzdata; the existing PWA
+venv supplied it without any installation by Calendar.
+
+Latest usage checkpoint: 24% used, 76% remaining in the 10080-minute window.
+No reset credits, purchases or model changes. Guard remains: no substantial new
+chunk at <=35% remaining; checkpoint and pause at <=30%; missing usage pauses.
+Feature work deadline remains 07:30 America/New_York December13 through Chief.
+
+## Next actions through Chief only
+
+- Core reviews owned source, then stages/commits/pushes only when approved by its
+  privacy/integration review. Calendar performs no Git mutations.
+- Core/Identity review the source authorization/credential gate and three
+  `calendar.read.*` projection descriptors before any runtime registration.
+- Core exposes public timezone resolution via the existing utility; injection is
+  sufficient until that handshake and no task-private helper is imported.
+- Core reviews the exact parser/dependency pins/hashes and optional packaging.
+  Calendar used the already approved isolated environment for bounded parsing;
+  no installation by Calendar or global/PWA environment change occurred.
+- Core/Identity generalize durable preflight/confirmation wiring before attaching
+  the inert existing-event plans. New event creation and provider effect writers
+  still require implementation and tests. Current protocol is not an executor.
+- The operator retains all provider onboarding, keys, OAuth consent and live-change gates.
+
+## Slice2 delta and private evidence
+
+New files: ics.py, recurrence.py, test_ics.py. Existing code delta: google.py
+exports its injected resolver adapter as resolve_calendar_zone for parser reuse;
+its37 baseline tests still pass. The other13 baseline source/test files are
+unchanged. README/dependency-request/checkpoint reflect this new evidence. Total
+owned public manifest:20 files (10 source,7 tests,3 docs). Exact raw hashes, sizes,
+test environment, dependency state and reviewer handoff live only in ignored
+local evidence. Parser/recurrence remain callable domain functions with no runtime
+registration or network transport. Root lock/schema/runtime/private source settings
+remain owned by their existing workstreams. Concurrent Identity canonical overlay
+changes are recorded as test dependencies, not Calendar modifications.
+
+## Independent-review remediation
+
+R-CAL1: normalize confidential Google visibility as private; reject unknown,
+malformed or null values, preserving omitted/default/public. Regression tests
+normalize real-shaped provider fixtures before canonical shared-summary projection.
+
+R-CAL2: the earlier finite-UNTIL claim was incorrect for zero-candidate dateutil
+rules. The supported subset is now dense FREQ/INTERVAL/COUNT/UNTIL/WKST only;
+BY* selectors and sparse MONTHLY day>28 / YEARLY February29 anchors reject before
+library entry. Accepted rules receive precomputed bounded raw-position COUNT.
+At most that many next() calls execute, with no exhaustion/lookahead request;
+original COUNT/UNTIL, DST skips and recurrence identity are retained externally.
+Real pinned-library period guards measure accepted DAILY/WEEKLY/MONTHLY/YEARLY
+visits; impossible filtered DAILY/MONTHLY/high-frequency rules are never evaluated.
+No production monkeypatch, timeout, worker, new dependency or shared code change.
+Seven owned paths changed: google.py, recurrence.py, test_google.py,
+test_projection.py, test_ics.py, README.md and checkpoint.md. All other13 owned
+paths retain slice2 bytes. No new public paths.
+
+R-CAL3: independent review closed R-CAL1/R-CAL2 within the reduced subset, then
+found same-ZoneInfo wall-clock cutoff comparison could drop a valid first-fold
+event. Timed anchor, query-end/UNTIL reduction, candidate and final overlap
+comparisons now use UTC instants. Local DATE/wall period generation and RID remain
+unchanged. Four exact regressions cover the second-fold window end, inclusive UTC
+UNTIL, exclusive query/overlap boundaries and spring transition behavior. They
+reproduced the pre-fix failure; all61 prior tests plus4 now pass. The exact fold
+fixture still executes only its two admitted dateutil periods. R-CAL3 changes only
+recurrence.py, test_ics.py, README.md and checkpoint.md; other16 owned paths retain
+slice3 bytes. No new public paths or shared/dependency changes. Validation source:
+local and queried remote main e9d701bdee483faa0225d9e87fc9d5c3fe24fbcd; actual imported
+dependency byte equivalence is captured in ignored evidence. Deployment not verified.
