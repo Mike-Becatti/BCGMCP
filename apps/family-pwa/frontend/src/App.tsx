@@ -1,6 +1,8 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import Tasks, { HumanReview, Review } from './Tasks';
 import { ActionStatus, api, ApiError, receiptText, reviewExpired, SubmissionGate } from './requests';
+import CalendarWorkspace from './CalendarWorkspace';
+import { sourceHttp } from './sourceHttp';
 
 type Identity = {
   login: string;
@@ -85,7 +87,7 @@ export default function App() {
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [screen, setScreen] = useState<'chat' | 'todoist' | 'trello'>('chat');
+  const [screen, setScreen] = useState<'chat' | 'todoist' | 'trello' | 'calendar'>('chat');
   const [visited, setVisited] = useState<('todoist' | 'trello')[]>([]);
   const [taskBusy, setTaskBusy] = useState({ todoist: false, trello: false });
   const [taskUnfinished, setTaskUnfinished] = useState({ todoist: false, trello: false });
@@ -101,23 +103,30 @@ export default function App() {
   const bottom = useRef<HTMLDivElement>(null);
   const chatHeading = useRef<HTMLHeadingElement>(null);
   const anyBusy = busy || taskBusy.todoist || taskBusy.trello;
+  const epoch = useRef(0);
+  const [sessionEpoch, setSessionEpoch] = useState(0);
 
   async function checkSession() {
+    const started = epoch.current;
     setAuthChecking(true); setAuthCheckFailed(false); setError(null);
-    try { setIdentity(await api<Identity>('/api/me', { headers: requestHeaders() })); }
-    catch (caught) { if (!(caught instanceof ApiError && caught.status === 401)) { setError((caught as Error).message); setAuthCheckFailed(true); } }
-    finally { setAuthChecking(false); }
+    try { const current = await api<Identity>('/api/me', { headers: requestHeaders() }); if (epoch.current !== started) return; clearPrivateState(); setIdentity(current); }
+    catch (caught) { if (epoch.current === started && !(caught instanceof ApiError && caught.status === 401)) { setError((caught as Error).message); setAuthCheckFailed(true); } }
+    finally { if (epoch.current === started) setAuthChecking(false); }
   }
   useEffect(() => { void checkSession(); }, []);
   function clearPrivateState() {
+    // Invalidate async work synchronously, before React renders/unmounts children.
+    epoch.current++; setSessionEpoch(epoch.current);
     setIdentity(null); setMessages([]); setDraft(''); setConversationId(null); setPending(null);
     setSubmitted(false); setCancellationRequested(false); setActionStatus(null); sent.current = new SubmissionGate();
     setVisited([]); setTaskBusy({ todoist: false, trello: false }); setTaskUnfinished({ todoist: false, trello: false }); setScreen('chat'); setChallenge(null); setCode('');
+    setEmail(''); setBusy(false); setAuthChecking(false); setAuthCheckFailed(false);
   }
+  function sessionEnded() { clearPrivateState(); setError('Your session ended. Sign in again. A previous action’s result cannot be verified in a new session; do not assume it failed or repeat it.'); }
   useEffect(() => {
-    const ended = () => { clearPrivateState(); setError('Your session ended. Sign in again. A previous action’s result cannot be verified in a new session; do not assume it failed or repeat it.'); };
+    const ended = () => sessionEnded();
     window.addEventListener('home-session-expired', ended);
-    return () => window.removeEventListener('home-session-expired', ended);
+    return () => { epoch.current++; window.removeEventListener('home-session-expired', ended); };
   }, []);
   useEffect(() => {
     if (!pending && !challenge) return;
@@ -134,6 +143,7 @@ export default function App() {
     event.preventDefault();
     const content = draft.trim();
     if (!content || busy || pending) return;
+    const started = epoch.current;
     setError(null);
     setBusy(true);
     setMessages((current) => [...current, { id: crypto.randomUUID(), role: "user", content }]);
@@ -143,6 +153,7 @@ export default function App() {
         headers: requestHeaders(true),
         body: JSON.stringify({ conversation_id: conversationId, message: content })
       });
+      if (epoch.current !== started) return;
       setConversationId(result.conversation_id);
       setDraft(current => current.trim() === content ? '' : current);
       setMessages((current) => [
@@ -152,15 +163,17 @@ export default function App() {
       setPending(result.pending_action);
       setSubmitted(result.pending_action ? sent.current.has(result.pending_action.id) : false); setCancellationRequested(Boolean(result.pending_action?.cancellation_requested)); setActionStatus(result.action_status || null);
     } catch (caught) {
+      if (epoch.current !== started) return;
       setError(`${(caught as Error).message} No automatic retry was made.${!(caught instanceof ApiError) || caught.status >= 500 || caught.outcome === 'ambiguous' ? ' Your message may have been received. Check the conversation before sending it again.' : ''}`);
     } finally {
-      setBusy(false);
+      if (epoch.current === started) setBusy(false);
     }
   }
 
   async function resolve(action: "confirm" | "reject") {
     if (!pending || busy || submitted) return;
     if (action === 'confirm' && (cancellationRequested || pending.cancellation_requested || reviewExpired(pending.expires_at, Date.now()) || !pending.canonical_preview || !pending.binding_sha256 || !sent.current.claim(pending.id))) return;
+    const started = epoch.current;
     if (action === 'confirm') setSubmitted(true); else setCancellationRequested(true);
     setBusy(true);
     setError(null);
@@ -170,6 +183,7 @@ export default function App() {
         headers: requestHeaders(true),
         body: JSON.stringify(action === 'confirm' && pending.binding_sha256 ? { binding_sha256: pending.binding_sha256 } : {})
       });
+      if (epoch.current !== started) return;
       setPending(result.pending_action);
       setActionStatus(result.action_status || null);
       setSubmitted(result.pending_action ? sent.current.has(result.pending_action.id) : false);
@@ -179,30 +193,34 @@ export default function App() {
         { id: crypto.randomUUID(), role: "assistant", content: result.message }
       ]);
     } catch (caught) {
+      if (epoch.current !== started) return;
       setError(`${(caught as Error).message} Check action status before making another change.`);
     } finally {
-      setBusy(false);
+      if (epoch.current === started) setBusy(false);
     }
   }
 
   async function checkActionStatus() {
     if (!pending || busy) return;
+    const started = epoch.current;
     setBusy(true); setError(null);
     try {
       const result = await api<ActionStatus>(`/api/task-proposals/${encodeURIComponent(pending.id)}/status`, { headers: requestHeaders() });
+      if (epoch.current !== started) return;
       setActionStatus(result);
       if (result.cancellation_requested || result.local_state === 'cancellation_pending') setCancellationRequested(true);
       if (['succeeded', 'failed_before_effect', 'ambiguous_after_dispatch', 'rejected', 'expired'].includes(result.state)) {
         setPending(null);
         setMessages(current => [...current, { id: crypto.randomUUID(), role: 'assistant', content: receiptText(result) }]);
       }
-    } catch (caught) { setError(`${(caught as Error).message} The previous action has not been verified here. Do not repeat it.`); }
-    finally { setBusy(false); }
+    } catch (caught) { if (epoch.current === started) setError(`${(caught as Error).message} The previous action has not been verified here. Do not repeat it.`); }
+    finally { if (epoch.current === started) setBusy(false); }
   }
 
   async function requestCode(event: FormEvent) {
     event.preventDefault();
     if (!email.trim() || busy) return;
+    const started = epoch.current;
     setBusy(true);
     setError(null);
     try {
@@ -211,17 +229,19 @@ export default function App() {
         headers: requestHeaders(true),
         body: JSON.stringify({ email: email.trim() })
       });
+      if (epoch.current !== started) return;
       setChallenge(result);
     } catch (caught) {
-      setError((caught as Error).message);
+      if (epoch.current === started) setError((caught as Error).message);
     } finally {
-      setBusy(false);
+      if (epoch.current === started) setBusy(false);
     }
   }
 
   async function verifyCode(event: FormEvent) {
     event.preventDefault();
     if (!challenge || !code.trim() || busy) return;
+    const started = epoch.current;
     setBusy(true);
     setError(null);
     try {
@@ -230,20 +250,21 @@ export default function App() {
         headers: requestHeaders(true),
         body: JSON.stringify({ challenge_id: challenge.challenge_id, code: code.trim() })
       });
+      if (epoch.current !== started) return;
       const current = await api<Identity>("/api/me", { headers: requestHeaders() });
-      setIdentity(current);
-      setCode("");
-      setChallenge(null);
+      if (epoch.current !== started) return;
+      clearPrivateState(); setIdentity(current);
     } catch (caught) {
-      setError((caught as Error).message);
+      if (epoch.current === started) setError((caught as Error).message);
     } finally {
-      setBusy(false);
+      if (epoch.current === started) setBusy(false);
     }
   }
 
   async function logout() {
     if (anyBusy) return;
     if ((pending || draft.trim() || taskUnfinished.todoist || taskUnfinished.trello || actionStatus?.state === 'ambiguous_after_dispatch') && !window.confirm('Signing out discards drafts and ends access to this session’s pending action status. Check any submitted action before signing out. Sign out now?')) return;
+    const started = epoch.current;
     setBusy(true);
     setError(null);
     try {
@@ -252,12 +273,14 @@ export default function App() {
         headers: requestHeaders(true),
         body: "{}"
       });
+      if (epoch.current !== started) return;
       clearPrivateState();
     } catch (caught) {
+      if (epoch.current !== started) return;
       if (caught instanceof ApiError && caught.status === 401) clearPrivateState();
       setError((caught as Error).message);
     } finally {
-      setBusy(false);
+      if (epoch.current === started) setBusy(false);
     }
   }
 
@@ -325,7 +348,9 @@ export default function App() {
         </span><button className="sign-out" onClick={logout} disabled={anyBusy}>Sign out</button></div>
       </header>
 
-      <nav className="home-tabs" aria-label="Home sections">{([['chat', 'Chat'], ['todoist', 'My routines'], ['trello', 'Home board']] as const).map(([id, label]) => <button key={id} aria-current={screen === id ? 'page' : undefined} disabled={anyBusy} onClick={() => { setScreen(id); if (id !== 'chat') setVisited(current => current.includes(id) ? current : [...current, id]); }}>{label}</button>)}</nav>
+      <nav className="home-tabs" aria-label="Home sections">{([['chat', 'Chat'], ['todoist', 'My routines'], ['trello', 'Home board'], ['calendar', 'Calendar']] as const).map(([id, label]) => <button key={id} aria-current={screen === id ? 'page' : undefined} disabled={anyBusy} onClick={() => { setScreen(id); if (id === 'todoist' || id === 'trello') setVisited(current => current.includes(id) ? current : [...current, id]); }}>{label}</button>)}</nav>
+
+      {screen === 'calendar' && <div className="section-panel"><CalendarWorkspace key={sessionEpoch} requestKey={String(sessionEpoch)} view={sourceHttp.view} read={sourceHttp.read} onReauthenticate={() => { if (epoch.current === sessionEpoch) sessionEnded(); }} /></div>}
 
       {visited.map(connector => <div className="section-panel" key={connector} hidden={screen !== connector}><Tasks connector={connector} api={api} headers={requestHeaders} onBusyChange={connector === 'todoist' ? reportTodoistBusy : reportTrelloBusy} onUnfinishedChange={connector === 'todoist' ? reportTodoistUnfinished : reportTrelloUnfinished} /></div>)}
       <div className="section-panel chat-panel" hidden={screen !== 'chat'}>

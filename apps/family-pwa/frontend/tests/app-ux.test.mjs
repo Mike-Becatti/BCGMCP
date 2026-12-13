@@ -3,6 +3,9 @@ import { after, test } from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer } from 'vite';
+import { transformWithOxc } from 'vite';
+import fs from 'node:fs/promises';
+import vm from 'node:vm';
 
 const server = await createServer({ server: { middlewareMode: true, hmr: false, ws: false }, appType: 'custom' });
 after(async () => { await server.close(); });
@@ -141,4 +144,175 @@ test('initial app exposes a session status instead of prematurely showing sign-i
   const markup = renderToStaticMarkup(React.createElement(App));
   assert.ok(markup.includes('role="status"') && markup.includes('Checking your secure session'));
   assert.ok(!markup.includes('Send one-time code'));
+});
+
+// Actual App + Workspace functions and production HTTP/Reader implementations.
+// Hook/JSX/passive scheduling is synthetic, not mounted React/browser evidence.
+const productionReads = await server.ssrLoadModule('/src/sourceReads.ts');
+const productionRequests = await server.ssrLoadModule('/src/requests.ts');
+const { sourceHttp } = await server.ssrLoadModule('/src/sourceHttp.ts');
+const workspaceSource = await fs.readFile(new URL('../src/CalendarWorkspace.tsx', import.meta.url), 'utf8');
+const appSource = await fs.readFile(new URL('../src/App.tsx', import.meta.url), 'utf8');
+async function compiled(source, filename, name) {
+  const result = await transformWithOxc(source, filename, { jsx: { runtime: 'classic' } });
+  return result.code.replace(/^import .*;\n/gm, '').replace(/^export default function /gm, 'function ').replace(/^export function /gm, 'function ').replaceAll('import.meta.env.VITE_DEV_USER', 'undefined') + `\nexports.component = ${name};`;
+}
+const compiledWorkspace = await compiled(workspaceSource, 'CalendarWorkspace.tsx', 'CalendarWorkspace');
+const compiledApp = await compiled(appSource, 'App.tsx', 'App');
+function functionSchedule(code, bindings = {}) {
+  const slots = [], pending = []; let cursor = 0;
+  const hooks = {
+    useState(initial) { const index = cursor++; slots[index] ??= { value: initial }; return [slots[index].value, value => { slots[index].value = typeof value === 'function' ? value(slots[index].value) : value; }]; },
+    useRef(initial) { const index = cursor++; return slots[index] ??= { current: initial }; },
+    useCallback(callback, deps) { const index = cursor++, old = slots[index]; if (!old || deps.some((value, i) => !Object.is(value, old.deps[i]))) slots[index] = { value: callback, deps }; return slots[index].value; },
+    useEffect(effect, deps) { const index = cursor++, old = slots[index]; if (!old || deps.some((value, i) => !Object.is(value, old.deps[i]))) pending.push({ index, effect, deps }); },
+  };
+  const exports = {};
+  vm.runInNewContext(code, { exports, ...hooks, ...productionReads, ...productionRequests, sourceHttp, ...bindings, crypto: globalThis.crypto, Date, window: globalThis.window, React: { createElement: (type, props, ...children) => ({ type, props: { ...props, children } }) } });
+  return { component: exports.component, render(props) { cursor = 0; return exports.component(props); }, flush() { for (const next of pending.splice(0)) { slots[next.index]?.cleanup?.(); slots[next.index] = { deps: next.deps, cleanup: next.effect() }; } }, unmount() { for (const slot of slots) slot?.cleanup?.(); } };
+}
+function nodes(tree) { if (!tree || typeof tree !== 'object') return []; if (Array.isArray(tree)) return tree.flatMap(nodes); return [tree, ...nodes(tree.props?.children)]; }
+function content(tree) { if (tree == null || typeof tree === 'boolean') return ''; if (typeof tree !== 'object') return String(tree); if (Array.isArray(tree)) return tree.map(content).join(''); return content(tree.props?.children); }
+const find = (tree, type, match = () => true) => nodes(tree).find(node => node.type === type && match(node));
+const button = (tree, label) => find(tree, 'button', node => content(node) === label);
+const ticks = async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); };
+const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
+const who = { login: 'synthetic', display_name: 'Synthetic member', role: 'member', capabilities: { chat: true, tools: true } };
+const response = (body, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+const sid = '11111111-1111-1111-1111-111111111111';
+const sourceView = () => ({ schema_version: 1, read_context: '22222222-2222-2222-2222-222222222222', as_of: '2001-02-03T06:30:00Z', sources: [{ id: sid, label: 'PRIVATE_SOURCE_LABEL', calendar_timezone: 'UTC', week_start: 1, today: '2001-02-03', supported_window_kinds: ['day', 'week'], supported_ceilings: ['details'] }] });
+async function syntheticApp(fetcher) {
+  const oldFetch = globalThis.fetch, oldWindow = globalThis.window;
+  const listeners = new Map();
+  globalThis.window = { addEventListener(name, callback) { if (!listeners.has(name)) listeners.set(name, new Set()); listeners.get(name).add(callback); }, removeEventListener(name, callback) { listeners.get(name)?.delete(callback); }, dispatchEvent(event) { for (const callback of listeners.get(event.type) ?? []) callback(); }, setInterval() { return 1; }, clearInterval() {}, confirm() { return true; } };
+  globalThis.fetch = fetcher;
+  const workspace = functionSchedule(compiledWorkspace, { CalendarAgenda() {} });
+  const app = functionSchedule(compiledApp, { CalendarWorkspace: workspace.component, Tasks() {}, Review() {} });
+  const workspaceNode = tree => find(tree, workspace.component);
+  return { app, workspace, workspaceNode, expire() { globalThis.window.dispatchEvent(new Event('home-session-expired')); }, cleanup() { workspace.unmount(); app.unmount(); globalThis.fetch = oldFetch; globalThis.window = oldWindow; } };
+}
+async function signInAgain(ui) {
+  let tree = ui.app.render(); find(tree, 'input', node => node.props.id === 'email').props.onChange({ target: { value: 'synthetic@example.invalid' } });
+  tree = ui.app.render(); await find(tree, 'form').props.onSubmit({ preventDefault() {} });
+  tree = ui.app.render(); find(tree, 'input', node => node.props.id === 'code').props.onChange({ target: { value: '000123' } });
+  tree = ui.app.render(); await find(tree, 'form').props.onSubmit({ preventDefault() {} });
+  return ui.app.render();
+}
+const authResponse = path => path === '/api/me' ? response(who) : path === '/api/auth/request-code' ? response({ challenge_id: 'synthetic-challenge', expires_at: '2099-01-01T00:00:00Z' }) : path === '/api/auth/verify-code' ? response({ status: 'ok' }) : null;
+
+test('actual App mounts source Workspace only on explicit Calendar entry, with cookie adapter; exit aborts', async () => {
+  const pending = deferred(), calls = []; let signal;
+  const ui = await syntheticApp(async (path, init) => { calls.push(path); if (path === '/api/me') return response(who); signal = init.signal; return pending.promise; });
+  try {
+    ui.app.render(); ui.app.flush(); await ticks(); let tree = ui.app.render(); assert.deepEqual(calls, ['/api/me']); assert.equal(ui.workspaceNode(tree), undefined);
+    button(tree, 'Calendar').props.onClick(); tree = ui.app.render(); const selected = ui.workspaceNode(tree); assert.ok(selected); assert.equal(typeof selected.props.requestKey, 'string');
+    ui.workspace.render(selected.props); ui.workspace.flush(); assert.equal(calls.length, 2); assert.equal(calls[1], '/api/source-reads/google/view');
+    button(tree, 'Chat').props.onClick(); tree = ui.app.render(); assert.equal(ui.workspaceNode(tree), undefined); ui.workspace.unmount(); assert.equal(signal.aborted, true);
+    pending.resolve(response(sourceView())); await ticks(); assert.equal(calls.length, 2);
+  } finally { ui.cleanup(); }
+});
+test('actual App current source401 globally clears drafts/identity, same-login reauth gets a new epoch', async () => {
+  const late = deferred();
+  const ui = await syntheticApp(async path => authResponse(path) ?? late.promise);
+  try {
+    ui.app.render(); ui.app.flush(); await ticks(); let tree = ui.app.render(); find(tree, 'textarea').props.onChange({ target: { value: 'PRIVATE_DRAFT' } });
+    tree = ui.app.render(); button(tree, 'Calendar').props.onClick(); tree = ui.app.render(); const before = ui.workspaceNode(tree).props;
+    ui.workspace.render(before); ui.workspace.flush(); late.resolve(response({ detail: 'PRIVATE_BODY' }, 401)); await ticks();
+    tree = ui.app.render(); assert.ok(content(tree).includes('Sign in to Home')); assert.equal(ui.workspaceNode(tree), undefined); assert.ok(!content(tree).includes('PRIVATE_DRAFT'));
+    tree = await signInAgain(ui); assert.ok(content(tree).includes(who.display_name)); assert.equal(find(tree, 'textarea').props.value, '');
+    button(tree, 'Calendar').props.onClick(); const after = ui.workspaceNode(ui.app.render()).props;
+    assert.notEqual(before.requestKey, after.requestKey); assert.notEqual(before.key, after.key);
+    before.onReauthenticate(); assert.ok(content(ui.app.render()).includes(who.display_name), 'old App callback cannot clear the new same-login session');
+  } finally { ui.cleanup(); }
+});
+test('actual App/Workspace oldactor401 before passive cleanup cannot sign out a new same-login session', async () => {
+  const late = deferred(); let sourceCalls = 0;
+  const ui = await syntheticApp(async path => authResponse(path) ?? (++sourceCalls === 1 ? late.promise : response({})));
+  try {
+    ui.app.render(); ui.app.flush(); await ticks(); let tree = ui.app.render(); button(tree, 'Calendar').props.onClick(); const oldProps = ui.workspaceNode(ui.app.render()).props;
+    ui.workspace.render(oldProps); ui.workspace.flush(); ui.expire(); tree = await signInAgain(ui);
+    // Keep old Workspace active, deliberately before its passive unmount cleanup.
+    late.resolve(response({}, 401)); await ticks(); tree = ui.app.render(); assert.ok(content(tree).includes(who.display_name)); assert.ok(!content(tree).includes('Sign in to Home')); assert.equal(sourceCalls, 1);
+  } finally { ui.cleanup(); }
+});
+test('actual App retains identity on source403 while Workspace removes source choices and agenda', async () => {
+  const ui = await syntheticApp(async path => authResponse(path) ?? (path.endsWith('/view') ? response(sourceView()) : response({}, 403)));
+  try {
+    ui.app.render(); ui.app.flush(); await ticks(); let tree = ui.app.render(); button(tree, 'Calendar').props.onClick(); const props = ui.workspaceNode(ui.app.render()).props;
+    ui.workspace.render(props); ui.workspace.flush(); await ticks(); const panel = ui.workspace.render(props);
+    assert.deepEqual(panel.props.state, { kind: 'forbidden' }); assert.ok(!JSON.stringify(panel.props.state).includes('PRIVATE_SOURCE_LABEL')); assert.ok(content(ui.app.render()).includes(who.display_name));
+  } finally { ui.cleanup(); }
+});
+test('actual App rejects delayed session identity after expiry and ignores old request-code results', async () => {
+  for (const scenario of ['identity', 'request-code']) {
+    const late = deferred();
+    const ui = await syntheticApp(async path => { if (scenario === 'identity') return late.promise; return path === '/api/me' ? response({}, 401) : late.promise; });
+    try {
+      ui.app.render(); ui.app.flush(); await ticks();
+      if (scenario === 'request-code') { let tree = ui.app.render(); find(tree, 'input', n => n.props.id === 'email').props.onChange({ target: { value: 'synthetic@example.invalid' } }); tree = ui.app.render(); void find(tree, 'form').props.onSubmit({ preventDefault() {} }); }
+      ui.expire(); late.resolve(response(scenario === 'identity' ? who : { challenge_id: 'PRIVATE_OLD', expires_at: '2099-01-01T00:00:00Z' })); await ticks();
+      const tree = ui.app.render(); assert.ok(content(tree).includes('Sign in to Home')); assert.ok(find(tree, 'input', n => n.props.id === 'email')); assert.equal(find(tree, 'input', n => n.props.id === 'code'), undefined); assert.ok(!content(tree).includes(who.display_name));
+    } finally { ui.cleanup(); }
+  }
+});
+test('actual App late chat/confirm/status results and finalizers cannot repopulate new session state', async () => {
+  for (const scenario of ['chat', 'confirm', 'status']) {
+    const late = deferred(); let chatCalls = 0;
+    const ui = await syntheticApp(async path => {
+      const auth = authResponse(path); if (auth) return auth;
+      if (path === '/api/chat' && (scenario !== 'chat' || chatCalls++ > 0)) return response({ conversation_id: 'synthetic-conversation', message: 'Synthetic review', pending_action: { ...pending, expires_at: '2099-01-01T00:00:00Z' } });
+      return late.promise;
+    });
+    try {
+      ui.app.render(); ui.app.flush(); await ticks(); let tree = ui.app.render(); find(tree, 'textarea').props.onChange({ target: { value: 'Synthetic request' } }); tree = ui.app.render();
+      const sending = find(tree, 'form').props.onSubmit({ preventDefault() {} });
+      if (scenario !== 'chat') {
+        await sending; tree = ui.app.render(); const review = nodes(tree).find(node => typeof node.type === 'function' && node.type.name === 'ChatConfirmation'); assert.ok(review);
+        if (scenario === 'confirm') review.props.onConfirm();
+        else review.props.onStatus();
+      }
+      ui.expire(); await signInAgain(ui);
+      late.resolve(response(scenario === 'status' ? { state: 'succeeded', local_state: 'succeeded' } : { conversation_id: 'PRIVATE_OLD_CONVERSATION', message: 'PRIVATE_OLD_MESSAGE', pending_action: pending })); await ticks();
+      tree = ui.app.render(); assert.ok(content(tree).includes(who.display_name)); assert.ok(!content(tree).includes('PRIVATE_OLD') && !content(tree).includes('Synthetic review') && !content(tree).includes('Change completed'));
+      assert.equal(nodes(tree).filter(node => typeof node.type === 'function' && node.type.name === 'ChatConfirmation').length, 0); assert.equal(find(tree, 'textarea').props.value, ''); assert.equal(button(tree, 'Calendar').props.disabled, false);
+    } finally { ui.cleanup(); }
+  }
+});
+test('actual App old chat success/error finalizer cannot release a new session busy request', async () => {
+  for (const outcome of ['success', 'error']) {
+    const old = deferred(), current = deferred(); let sends = 0;
+    const ui = await syntheticApp(async path => authResponse(path) ?? (++sends === 1 ? old.promise : current.promise));
+    try {
+      ui.app.render(); ui.app.flush(); await ticks(); let tree = ui.app.render(); find(tree, 'textarea').props.onChange({ target: { value: 'Old request' } }); tree = ui.app.render(); void find(tree, 'form').props.onSubmit({ preventDefault() {} });
+      ui.expire(); tree = await signInAgain(ui); find(tree, 'textarea').props.onChange({ target: { value: 'Current request' } }); tree = ui.app.render(); void find(tree, 'form').props.onSubmit({ preventDefault() {} });
+      if (outcome === 'success') old.resolve(response({ conversation_id: 'PRIVATE_OLD', message: 'PRIVATE_OLD', pending_action: null })); else old.reject(new Error('PRIVATE_OLD_ERROR'));
+      await ticks(); tree = ui.app.render(); assert.equal(button(tree, 'Calendar').props.disabled, true, 'old finally cannot clear new busy state'); assert.ok(!content(tree).includes('PRIVATE_OLD')); assert.equal(find(tree, 'textarea').props.value, 'Current request');
+      current.resolve(response({ conversation_id: 'current-synthetic', message: 'Current response', pending_action: null })); await ticks(); assert.equal(button(ui.app.render(), 'Calendar').props.disabled, false);
+    } finally { ui.cleanup(); }
+  }
+});
+test('actual App guards both verification awaits against a session clear', async () => {
+  for (const phase of ['verify', 'identity']) {
+    const late = deferred(); let me = 0;
+    const ui = await syntheticApp(async path => {
+      if (path === '/api/me') return ++me === 1 ? response({}, 401) : late.promise;
+      if (path === '/api/auth/request-code') return response({ challenge_id: 'synthetic', expires_at: '2099-01-01T00:00:00Z' });
+      return phase === 'verify' ? late.promise : response({ status: 'ok' });
+    });
+    try {
+      ui.app.render(); ui.app.flush(); await ticks(); let tree = ui.app.render(); find(tree, 'input', n => n.props.id === 'email').props.onChange({ target: { value: 'synthetic@example.invalid' } }); tree = ui.app.render(); await find(tree, 'form').props.onSubmit({ preventDefault() {} });
+      tree = ui.app.render(); find(tree, 'input', n => n.props.id === 'code').props.onChange({ target: { value: '000123' } }); tree = ui.app.render(); const checking = find(tree, 'form').props.onSubmit({ preventDefault() {} }); await ticks();
+      ui.expire(); late.resolve(response(phase === 'verify' ? { status: 'ok' } : who)); await checking;
+      tree = ui.app.render(); assert.ok(content(tree).includes('Sign in to Home')); assert.ok(!content(tree).includes(who.display_name)); assert.equal(me, phase === 'verify' ? 1 : 2, 'expired verification cannot initiate identity read');
+    } finally { ui.cleanup(); }
+  }
+});
+test('actual App default-off503 is neutral and makes one explicit source read without logout or agenda fanout', async () => {
+  const calls = [];
+  const ui = await syntheticApp(async path => { calls.push(path); return authResponse(path) ?? response({ detail: 'PRIVATE_REASON' }, 503); });
+  try {
+    ui.app.render(); ui.app.flush(); await ticks(); let tree = ui.app.render(); button(tree, 'Calendar').props.onClick(); const props = ui.workspaceNode(ui.app.render()).props;
+    ui.workspace.render(props); ui.workspace.flush(); await ticks(); const panel = ui.workspace.render(props);
+    assert.equal(panel.props.state.kind, 'error'); assert.ok(!JSON.stringify(panel.props.state).includes('PRIVATE_REASON')); assert.ok(content(ui.app.render()).includes(who.display_name)); assert.deepEqual(calls, ['/api/me', '/api/source-reads/google/view']);
+  } finally { ui.cleanup(); }
 });
