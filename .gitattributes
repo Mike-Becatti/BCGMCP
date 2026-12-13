@@ -1,1 +1,2 @@
 apps/family-pwa/frontend/tests/fixtures/source-read-openapi.json -text whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
+apps/family-pwa/frontend/tests/fixtures/device-read-openapi.json -text whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol

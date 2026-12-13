@@ -151,13 +151,17 @@ test('initial app exposes a session status instead of prematurely showing sign-i
 const productionReads = await server.ssrLoadModule('/src/sourceReads.ts');
 const productionRequests = await server.ssrLoadModule('/src/requests.ts');
 const { sourceHttp } = await server.ssrLoadModule('/src/sourceHttp.ts');
+const productionDevices = await server.ssrLoadModule('/src/deviceReads.ts');
+const { deviceHttp } = await server.ssrLoadModule('/src/deviceHttp.ts');
 const workspaceSource = await fs.readFile(new URL('../src/CalendarWorkspace.tsx', import.meta.url), 'utf8');
+const devicesSource = await fs.readFile(new URL('../src/DevicesWorkspace.tsx', import.meta.url), 'utf8');
 const appSource = await fs.readFile(new URL('../src/App.tsx', import.meta.url), 'utf8');
 async function compiled(source, filename, name) {
   const result = await transformWithOxc(source, filename, { jsx: { runtime: 'classic' } });
   return result.code.replace(/^import .*;\n/gm, '').replace(/^export default function /gm, 'function ').replace(/^export function /gm, 'function ').replaceAll('import.meta.env.VITE_DEV_USER', 'undefined') + `\nexports.component = ${name};`;
 }
 const compiledWorkspace = await compiled(workspaceSource, 'CalendarWorkspace.tsx', 'CalendarWorkspace');
+const compiledDevices = await compiled(devicesSource, 'DevicesWorkspace.tsx', 'DevicesWorkspace');
 const compiledApp = await compiled(appSource, 'App.tsx', 'App');
 function functionSchedule(code, bindings = {}) {
   const slots = [], pending = []; let cursor = 0;
@@ -168,7 +172,7 @@ function functionSchedule(code, bindings = {}) {
     useEffect(effect, deps) { const index = cursor++, old = slots[index]; if (!old || deps.some((value, i) => !Object.is(value, old.deps[i]))) pending.push({ index, effect, deps }); },
   };
   const exports = {};
-  vm.runInNewContext(code, { exports, ...hooks, ...productionReads, ...productionRequests, sourceHttp, ...bindings, crypto: globalThis.crypto, Date, window: globalThis.window, React: { createElement: (type, props, ...children) => ({ type, props: { ...props, children } }) } });
+  vm.runInNewContext(code, { exports, ...hooks, ...productionReads, ...productionDevices, ...productionRequests, sourceHttp, deviceHttp, ...bindings, crypto: globalThis.crypto, Date, window: globalThis.window, React: { createElement: (type, props, ...children) => ({ type, props: { ...props, children } }) } });
   return { component: exports.component, render(props) { cursor = 0; return exports.component(props); }, flush() { for (const next of pending.splice(0)) { slots[next.index]?.cleanup?.(); slots[next.index] = { deps: next.deps, cleanup: next.effect() }; } }, unmount() { for (const slot of slots) slot?.cleanup?.(); } };
 }
 function nodes(tree) { if (!tree || typeof tree !== 'object') return []; if (Array.isArray(tree)) return tree.flatMap(nodes); return [tree, ...nodes(tree.props?.children)]; }
@@ -181,13 +185,13 @@ const who = { login: 'synthetic', display_name: 'Synthetic member', role: 'membe
 const response = (body, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 const sid = '11111111-1111-1111-1111-111111111111';
 const sourceView = () => ({ schema_version: 1, read_context: '22222222-2222-2222-2222-222222222222', as_of: '2001-02-03T06:30:00Z', sources: [{ id: sid, label: 'PRIVATE_SOURCE_LABEL', calendar_timezone: 'UTC', week_start: 1, today: '2001-02-03', supported_window_kinds: ['day', 'week'], supported_ceilings: ['details'] }] });
-async function syntheticApp(fetcher) {
+async function syntheticApp(fetcher, kind = 'calendar') {
   const oldFetch = globalThis.fetch, oldWindow = globalThis.window;
   const listeners = new Map();
   globalThis.window = { addEventListener(name, callback) { if (!listeners.has(name)) listeners.set(name, new Set()); listeners.get(name).add(callback); }, removeEventListener(name, callback) { listeners.get(name)?.delete(callback); }, dispatchEvent(event) { for (const callback of listeners.get(event.type) ?? []) callback(); }, setInterval() { return 1; }, clearInterval() {}, confirm() { return true; } };
   globalThis.fetch = fetcher;
-  const workspace = functionSchedule(compiledWorkspace, { CalendarAgenda() {} });
-  const app = functionSchedule(compiledApp, { CalendarWorkspace: workspace.component, Tasks() {}, Review() {} });
+  const workspace = functionSchedule(kind === 'devices' ? compiledDevices : compiledWorkspace, { CalendarAgenda() {} });
+  const app = functionSchedule(compiledApp, { CalendarWorkspace: kind === 'calendar' ? workspace.component : function CalendarWorkspace() {}, DevicesWorkspace: kind === 'devices' ? workspace.component : function DevicesWorkspace() {}, Tasks() {}, Review() {} });
   const workspaceNode = tree => find(tree, workspace.component);
   return { app, workspace, workspaceNode, expire() { globalThis.window.dispatchEvent(new Event('home-session-expired')); }, cleanup() { workspace.unmount(); app.unmount(); globalThis.fetch = oldFetch; globalThis.window = oldWindow; } };
 }
@@ -314,5 +318,69 @@ test('actual App default-off503 is neutral and makes one explicit source read wi
     ui.app.render(); ui.app.flush(); await ticks(); let tree = ui.app.render(); button(tree, 'Calendar').props.onClick(); const props = ui.workspaceNode(ui.app.render()).props;
     ui.workspace.render(props); ui.workspace.flush(); await ticks(); const panel = ui.workspace.render(props);
     assert.equal(panel.props.state.kind, 'error'); assert.ok(!JSON.stringify(panel.props.state).includes('PRIVATE_REASON')); assert.ok(content(ui.app.render()).includes(who.display_name)); assert.deepEqual(calls, ['/api/me', '/api/source-reads/google/view']);
+  } finally { ui.cleanup(); }
+});
+
+const deviceChoice = (source = sid) => ({ source_id: source, id: '44444444-4444-4444-4444-444444444444', label: 'PRIVATE_DEVICE_LABEL', allowed_operations: ['entity.read_state'] });
+const deviceView = () => ({ schema_version: 1, read_context: '22222222-2222-2222-2222-222222222222', as_of: '2001-02-03T06:30:00Z', devices: [deviceChoice()], page: { state: 'complete' } });
+const deviceState = () => ({ schema_version: 1, read_context: '22222222-2222-2222-2222-222222222222', binding_id: deviceChoice().id, label: deviceChoice().label, as_of: '2001-02-03T06:30:00Z', state: 'reported', reported_state: 'off', last_updated: '2001-02-03T05:00:00Z', allowed_operations: ['entity.read_state'] });
+const devicePath = `/api/source-reads/home-assistant/${sid}/devices/${deviceChoice().id}`;
+
+test('actual App Devices entry loads choices only; explicit choice/read and refresh retain pair, exit aborts', async () => {
+  const calls = [], late = deferred(); let reads = 0, signal;
+  const ui = await syntheticApp(async (path, init) => { calls.push(path); const auth = authResponse(path); if (auth) return auth; if (path.endsWith('/view')) return response(deviceView()); signal = init.signal; return ++reads === 1 ? response(deviceState()) : late.promise; }, 'devices');
+  try {
+    ui.app.render(); ui.app.flush(); await ticks(); let tree = ui.app.render(); assert.deepEqual(calls, ['/api/me']); assert.equal(ui.workspaceNode(tree), undefined);
+    button(tree, 'Devices').props.onClick(); tree = ui.app.render(); const props = ui.workspaceNode(tree).props; ui.workspace.render(props); ui.workspace.flush(); await ticks();
+    assert.deepEqual(calls, ['/api/me', '/api/source-reads/home-assistant/view']); assert.equal(ui.workspace.render(props).props.state.choice, null);
+    ui.workspace.render(props).props.onSelect(deviceChoice()); await ticks(); assert.equal(calls.at(-1), devicePath); assert.equal(ui.workspace.render(props).props.state.data.reported_state, 'off');
+    ui.workspace.render(props).props.onRefresh(); assert.equal(reads, 2); assert.equal(ui.workspace.render(props).props.state.data, null);
+    button(tree, 'Chat').props.onClick(); assert.equal(ui.workspaceNode(ui.app.render()), undefined); ui.workspace.unmount(); assert.equal(signal.aborted, true); late.resolve(response(deviceState())); await ticks(); assert.equal(calls.length, 4);
+  } finally { ui.cleanup(); }
+});
+test('actual Devices source403 clears choices/state without App logout, no state read without selection', async () => {
+  for (const phase of ['view', 'state']) {
+    const calls = [];
+    const ui = await syntheticApp(async path => { calls.push(path); return authResponse(path) ?? (phase === 'state' && path.endsWith('/view') ? response(deviceView()) : response({ detail: 'PRIVATE_REASON' }, 403)); }, 'devices');
+    try {
+      ui.app.render(); ui.app.flush(); await ticks(); let tree = ui.app.render(); button(tree, 'Devices').props.onClick(); const props = ui.workspaceNode(ui.app.render()).props; ui.workspace.render(props); ui.workspace.flush(); await ticks();
+      if (phase === 'state') { ui.workspace.render(props).props.onSelect(deviceChoice()); await ticks(); }
+      const state = ui.workspace.render(props).props.state; assert.deepEqual(state, { kind: 'forbidden' }); assert.ok(!JSON.stringify(state).includes('PRIVATE_DEVICE_LABEL')); assert.ok(content(ui.app.render()).includes(who.display_name)); assert.equal(calls.length, phase === 'view' ? 2 : 3);
+    } finally { ui.cleanup(); }
+  }
+});
+test('actual Devices current401 clears App private state and same-login reauth receives new epoch', async () => {
+  const late = deferred();
+  const ui = await syntheticApp(async path => authResponse(path) ?? (path.endsWith('/view') ? response(deviceView()) : late.promise), 'devices');
+  try {
+    ui.app.render(); ui.app.flush(); await ticks(); let tree = ui.app.render(); find(tree, 'textarea').props.onChange({ target: { value: 'PRIVATE_DRAFT' } }); tree = ui.app.render(); button(tree, 'Devices').props.onClick(); const before = ui.workspaceNode(ui.app.render()).props;
+    ui.workspace.render(before); ui.workspace.flush(); await ticks(); ui.workspace.render(before).props.onSelect(deviceChoice()); late.resolve(response({}, 401)); await ticks(); tree = ui.app.render(); assert.ok(content(tree).includes('Sign in to Home')); assert.equal(ui.workspaceNode(tree), undefined);
+    tree = await signInAgain(ui); assert.equal(find(tree, 'textarea').props.value, ''); button(tree, 'Devices').props.onClick(); const after = ui.workspaceNode(ui.app.render()).props; assert.notEqual(before.requestKey, after.requestKey); before.onReauthenticate(); assert.ok(content(ui.app.render()).includes(who.display_name));
+  } finally { ui.cleanup(); }
+});
+test('actual Devices oldactor401 before passive unmount cleanup cannot clear a new same-login session', async () => {
+  const late = deferred();
+  const ui = await syntheticApp(async path => authResponse(path) ?? late.promise, 'devices');
+  try {
+    ui.app.render(); ui.app.flush(); await ticks(); let tree = ui.app.render(); button(tree, 'Devices').props.onClick(); const props = ui.workspaceNode(ui.app.render()).props; ui.workspace.render(props); ui.workspace.flush();
+    ui.expire(); await signInAgain(ui); late.resolve(response({}, 401)); await ticks(); assert.ok(content(ui.app.render()).includes(who.display_name));
+  } finally { ui.cleanup(); }
+});
+test('actual Devices exit render fences old-entry401 before passive cleanup without changing Calendar', async () => {
+  const late = deferred(); let signal;
+  const ui = await syntheticApp(async (path, init) => authResponse(path) ?? (path.endsWith('/view') ? response(deviceView()) : (signal = init.signal, late.promise)), 'devices');
+  try {
+    ui.app.render(); ui.app.flush(); await ticks(); let tree = ui.app.render(); button(tree, 'Devices').props.onClick(); tree = ui.app.render(); const props = ui.workspaceNode(tree).props; ui.workspace.render(props); ui.workspace.flush(); await ticks(); ui.workspace.render(props).props.onSelect(deviceChoice());
+    button(tree, 'Calendar').props.onClick(); tree = ui.app.render(); assert.equal(ui.workspaceNode(tree), undefined); assert.equal(signal.aborted, false, 'exercise real render-to-passive-cleanup interval');
+    late.resolve(response({}, 401)); await ticks(); assert.ok(content(ui.app.render()).includes(who.display_name)); ui.workspace.unmount(); assert.equal(signal.aborted, true);
+    button(tree, 'Devices').props.onClick(); const newEntry = ui.workspaceNode(ui.app.render()).props; assert.equal(newEntry.requestKey, props.requestKey); props.onReauthenticate(); assert.ok(content(ui.app.render()).includes(who.display_name), 'old entry callback stays invalid even after returning in same session');
+  } finally { ui.cleanup(); }
+});
+test('actual Devices OFF503 is neutral one-read unavailability without logout, probe or provider fanout', async () => {
+  const calls = [];
+  const ui = await syntheticApp(async path => { calls.push(path); return authResponse(path) ?? response({ detail: 'PRIVATE' }, 503); }, 'devices');
+  try {
+    ui.app.render(); ui.app.flush(); await ticks(); let tree = ui.app.render(); button(tree, 'Devices').props.onClick(); const props = ui.workspaceNode(ui.app.render()).props; ui.workspace.render(props); ui.workspace.flush(); await ticks(); const state = ui.workspace.render(props).props.state;
+    assert.equal(state.kind, 'error'); assert.ok(!JSON.stringify(state).includes('PRIVATE')); assert.ok(content(ui.app.render()).includes(who.display_name)); assert.deepEqual(calls, ['/api/me', '/api/source-reads/home-assistant/view']);
   } finally { ui.cleanup(); }
 });

@@ -3,6 +3,8 @@ import Tasks, { HumanReview, Review } from './Tasks';
 import { ActionStatus, api, ApiError, receiptText, reviewExpired, SubmissionGate } from './requests';
 import CalendarWorkspace from './CalendarWorkspace';
 import { sourceHttp } from './sourceHttp';
+import DevicesWorkspace from './DevicesWorkspace';
+import { deviceHttp } from './deviceHttp';
 
 type Identity = {
   login: string;
@@ -87,7 +89,7 @@ export default function App() {
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [screen, setScreen] = useState<'chat' | 'todoist' | 'trello' | 'calendar'>('chat');
+  const [screen, setScreen] = useState<'chat' | 'todoist' | 'trello' | 'calendar' | 'devices'>('chat');
   const [visited, setVisited] = useState<('todoist' | 'trello')[]>([]);
   const [taskBusy, setTaskBusy] = useState({ todoist: false, trello: false });
   const [taskUnfinished, setTaskUnfinished] = useState({ todoist: false, trello: false });
@@ -105,6 +107,10 @@ export default function App() {
   const anyBusy = busy || taskBusy.todoist || taskBusy.trello;
   const epoch = useRef(0);
   const [sessionEpoch, setSessionEpoch] = useState(0);
+  const deviceEntry = useRef<object | null>(null);
+  if (screen !== 'devices') deviceEntry.current = null;
+  else if (!deviceEntry.current) deviceEntry.current = {};
+  const currentDeviceEntry = deviceEntry.current;
 
   async function checkSession() {
     const started = epoch.current;
@@ -348,9 +354,10 @@ export default function App() {
         </span><button className="sign-out" onClick={logout} disabled={anyBusy}>Sign out</button></div>
       </header>
 
-      <nav className="home-tabs" aria-label="Home sections">{([['chat', 'Chat'], ['todoist', 'My routines'], ['trello', 'Home board'], ['calendar', 'Calendar']] as const).map(([id, label]) => <button key={id} aria-current={screen === id ? 'page' : undefined} disabled={anyBusy} onClick={() => { setScreen(id); if (id === 'todoist' || id === 'trello') setVisited(current => current.includes(id) ? current : [...current, id]); }}>{label}</button>)}</nav>
+      <nav className="home-tabs" aria-label="Home sections">{([['chat', 'Chat'], ['todoist', 'My routines'], ['trello', 'Home board'], ['calendar', 'Calendar'], ['devices', 'Devices']] as const).map(([id, label]) => <button key={id} aria-current={screen === id ? 'page' : undefined} disabled={anyBusy} onClick={() => { setScreen(id); if (id === 'todoist' || id === 'trello') setVisited(current => current.includes(id) ? current : [...current, id]); }}>{label}</button>)}</nav>
 
       {screen === 'calendar' && <div className="section-panel"><CalendarWorkspace key={sessionEpoch} requestKey={String(sessionEpoch)} view={sourceHttp.view} read={sourceHttp.read} onReauthenticate={() => { if (epoch.current === sessionEpoch) sessionEnded(); }} /></div>}
+      {screen === 'devices' && <div className="section-panel"><DevicesWorkspace key={sessionEpoch} requestKey={String(sessionEpoch)} view={deviceHttp.view} read={deviceHttp.read} onReauthenticate={() => { if (epoch.current === sessionEpoch && currentDeviceEntry && deviceEntry.current === currentDeviceEntry) sessionEnded(); }} /></div>}
 
       {visited.map(connector => <div className="section-panel" key={connector} hidden={screen !== connector}><Tasks connector={connector} api={api} headers={requestHeaders} onBusyChange={connector === 'todoist' ? reportTodoistBusy : reportTrelloBusy} onUnfinishedChange={connector === 'todoist' ? reportTodoistUnfinished : reportTrelloUnfinished} /></div>)}
       <div className="section-panel chat-panel" hidden={screen !== 'chat'}>
