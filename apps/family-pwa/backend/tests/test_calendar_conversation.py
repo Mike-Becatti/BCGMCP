@@ -11,7 +11,7 @@ from test_source_reads import settings, Peer, gateway, view, calendar, SOURCE, R
 
 
 def plan(**overrides):
-    return dict({"mode": "agenda", "start": "2026-01-03", "end": "2026-01-03",
+    return dict({"time_only": False, "mode": "agenda", "start": "2026-01-03", "end": "2026-01-03",
                  "from_minute": 0, "until_minute": 1440, "minimum": 1, "term": ""}, **overrides)
 
 
@@ -166,7 +166,9 @@ def test_afternoon_followup_keeps_all_day_and_repeated_titles_despite_partial_in
         chat.events.append(item)
     first = chat.send("How busy is Saturday?").json()
     assert len(first["message"].split("\n\n")[-1].splitlines()[1:]) == 8
-    chat.model.plan = plan(from_minute=720, until_minute=1080)
+    # Even a proposed switch to openings and a different date cannot drop agenda rows.
+    chat.model.plan = plan(time_only=True, mode="free", start="2026-01-04", end="2026-01-04",
+                           from_minute=720, until_minute=1080)
     second = chat.send("What about just the afternoons?", first["conversation_id"]).json()
     header, *rows = second["message"].split("\n\n")[-1].splitlines()
     assert header.endswith("6 events")
@@ -184,3 +186,11 @@ def test_complete_agenda_even_above_previous_cutoff_or_summary_budget(chat, coun
     rows = result.split("\n\n")[-1].splitlines()[1:]
     assert [row.split(" \u2014 ", 1)[1] for row in rows] == [f"Session {i}" for i in range(count)]
     assert len(chat.model.calls) == (2 if count <= 40 else 1)
+
+
+def test_hours_only_followup_preserves_free_time_and_duration(chat):
+    chat.model.plan = plan(mode="free", minimum=60)
+    cid = chat.send("Where can I fit in an hour?").json()["conversation_id"]
+    chat.model.plan = plan(mode="agenda", time_only=True, from_minute=720, until_minute=810)
+    reply = chat.send("Limit that to noon through 1:30", cid).json()["message"]
+    assert "No matching opening" in reply

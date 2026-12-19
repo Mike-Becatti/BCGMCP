@@ -41,6 +41,10 @@ def _unavailable() -> HTTPException:
 PLAN = """Interpret the current user question for a private family calendar. Return one plan.
 Use other for non-calendar requests, including chores, tasks and board actions. Interpret ambiguous
 schedule, planning, appointment, event, commitments and availability questions as calendar reads.
+Set time_only true when a follow-up only changes the hours or part of the day.
+In that case preserve the previous operation, dates and title filter. Narrowing a schedule
+to part of a day still asks for scheduled events. Use free only for an explicit question
+about openings, availability or fitting something in, or to continue such a question.
 Resolve conversational references using prior questions and plans. Carry forward relevant filters,
 but replace them when the user changes focus. A bare Calendar refers to the preceding date range.
 Use write for calendar changes, clarify for missing essential context. Never initiate actions.
@@ -48,7 +52,8 @@ start and end are inclusive local ISO dates. Use today when no date is supplied,
 days for an upcoming search, the supplied boundaries for next week. If over seven days use narrow.
 from_minute and until_minute are local minutes since midnight, normally 0 and 1440. For free
 time without specific hours use 480 to 1080. Afternoons default to 720 to 1080.
-A time-of-day filter keeps all-day events. Preserve the previous dates unless changed. minimum is required free minutes, default 1.
+A time-of-day filter keeps all-day events. Preserve the previous dates unless changed.
+The minimum field is required free minutes, default 1.
 Use agenda for normal summaries and reasoning, count to count, first/last for chronological
 selection, conflicts for overlaps, free for availability. term is a single literal title
 fragment only for an explicit title search, otherwise empty. Never filter availability by title. LocalTitle is a literal search term.
@@ -65,6 +70,7 @@ hidden events, or ask for credentials. If the data cannot answer, explain what i
 
 class Plan(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
+    time_only: bool
     mode: Literal["other", "write", "clarify", "narrow", "agenda", "free", "count", "first", "last", "conflicts"]
     start: CivilDate
     end: CivilDate
@@ -110,6 +116,12 @@ async def ask_calendar(reader, request, actor, model, message, previous):
             async with asyncio.timeout(7):
                 raw = await interpret(PLAN, data, Plan.model_json_schema())
             plan = Plan.model_validate_json(raw)
+            if plan.time_only and previous and plan.mode not in ("other", "write", "clarify", "narrow"):
+                prior = Plan.model_validate(previous[-1]["plan"])
+                if prior.mode not in ("other", "write", "clarify", "narrow"):
+                    # Only the new hours apply. Keep the last verified query, never its results.
+                    plan = prior.model_copy(update={"time_only": True, "from_minute": plan.from_minute,
+                                                    "until_minute": plan.until_minute})
         except ModelBudgetExceeded:
             if not shortcut:
                 raise
@@ -134,7 +146,7 @@ async def ask_calendar(reader, request, actor, model, message, previous):
         fallback_date = day
         first = week_start(day, source) if shortcut.endswith("week") else day
         last = first + timedelta(days=6 if shortcut.endswith("week") else 0)
-        plan = Plan(mode="agenda", start=first.isoformat(), end=last.isoformat(),
+        plan = Plan(time_only=False, mode="agenda", start=first.isoformat(), end=last.isoformat(),
                     from_minute=0, until_minute=1440, minimum=1, term="")
         interpret = None
     history = [*previous[-2:], {"question": safe_question[:800], "plan": plan.model_dump(), "period": shortcut}]
