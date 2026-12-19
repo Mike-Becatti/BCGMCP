@@ -1,5 +1,5 @@
 #Requires -Version 7.0
-# Library checkpoint: the actual lifecycle entry point is NOT IMPLEMENTED yet.
+# Preview is the default. Execute performs maintenance on an existing deployment.
 # No Engine operation or file publication occurs merely by loading this file.
 [CmdletBinding()]
 param([string]$AppImage,[string]$IngressImage,[string]$OperatorImage,[string]$EnvFile,

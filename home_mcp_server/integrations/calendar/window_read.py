@@ -1,7 +1,9 @@
 """Google complete-window domain port. No authorization, credentials or real IO."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import re
+import unicodedata
 from datetime import date, datetime, time, timezone
 import inspect
 import json
@@ -214,6 +216,10 @@ def _page(body,page_size,budget):
         if (not isinstance(value,dict) or value.get("kind") != "calendar#events"
                 or not isinstance(value.get("items"),list) or len(value["items"]) > page_size):
             raise ValueError
+        # Google may downgrade a previously usable calendar to time-only access.
+        # Do not interpret the placeholder title "Busy" as an ordinary event.
+        if "accessRole" in value and value["accessRole"] not in ("owner", "writer"):
+            raise CalendarError("calendar.provider_access_denied")
         page = value.get("nextPageToken")
         sync = value.get("nextSyncToken")
         if "nextPageToken" in value:
@@ -223,6 +229,8 @@ def _page(body,page_size,budget):
         if page is not None and sync is not None:
             raise ValueError
         return value["items"],page
+    except CalendarError:
+        raise
     except Exception:
         raise CalendarError("calendar.invalid_window_page") from None
 
@@ -235,6 +243,14 @@ def _event_span_utc(event,source_zone):
     return span.start,span.end
 
 
+def _protected_title(title):
+    """Reserve AW as a word. Missing/redacted titles cannot prove safe disclosure."""
+    if not isinstance(title, str):
+        return True
+    normalized = unicodedata.normalize("NFKC", title).strip()
+    return not normalized or bool(re.search(r"(?<![^\W_])aw(?![^\W_])", normalized, re.IGNORECASE))
+
+
 class GoogleWindowReadAdapter:
     def __init__(self,source: CalendarSource,transport: WindowReadTransport,resolve_zone: ZoneResolver):
         if not isinstance(source,CalendarSource) or source.account.provider is not Provider.GOOGLE:
@@ -245,7 +261,7 @@ class GoogleWindowReadAdapter:
         self._source,self._transport,self._resolve_zone = source,transport,resolve_zone
 
     def read_window(self,window: QueryWindow,*,budget: WindowReadBudget,
-                    before_read: Callable[[],None]) -> CompleteWindowBatch:
+                    before_read: Callable[[],None], protect_family: bool = False) -> CompleteWindowBatch:
         if not isinstance(window,QueryWindow) or not isinstance(budget,WindowReadBudget):
             raise CalendarError("calendar.invalid_window_read")
         if not callable(before_read) or inspect.iscoroutinefunction(before_read):
@@ -254,7 +270,7 @@ class GoogleWindowReadAdapter:
         # than promise completeness after silently narrowing an authorized window.
         if window.start.microsecond or window.end.microsecond:
             raise CalendarError("calendar.window_precision_unsupported")
-        source,transport,resolver = self._source,self._transport,self._resolve_zone
+        source,resolver = self._source,self._resolve_zone
         source_zone = resolve_calendar_zone(resolver,source.timezone_name)
         base = "https://www.googleapis.com/calendar/v3/calendars/" + quote(source.provider_calendar_id,safe="") + "/events"
         params = {"singleEvents":"true","timeMin":window.start.isoformat(),"timeMax":window.end.isoformat(),
@@ -263,28 +279,7 @@ class GoogleWindowReadAdapter:
         events,ids,occurrences,pages = [],set(),set(),set()
         last_start = None
         while True:
-            budget.check_request()
-            url = validate_https(base+"?"+urlencode(params),HOSTS)
-            # Deliberately OUTSIDE checked_read's availability catch. Durable
-            # authentication/audit exceptions must propagate as their exact objects.
-            callback_result = before_read()
-            if callback_result is not None:
-                if inspect.iscoroutine(callback_result):
-                    callback_result.close()
-                raise CalendarError("calendar.sync_before_read_required")
-            timeout,byte_cap,permit = budget.claim_request()
-            try:
-                response = checked_read(_TimedTransport(transport,timeout,byte_cap),"GET",url,
-                                        headers={"Accept":"application/json"})
-            except Exception:
-                budget.fail_request(permit)
-                raise
-            budget.accept_response(len(response.body),permit)
-            if response.status in {401,403}:
-                raise CalendarError("calendar.provider_access_denied")
-            if response.status != 200:
-                raise CalendarError("calendar.window_provider_unavailable")
-            items,next_page = _page(response.body,budget.limits.page_size,budget)
+            items, next_page = self._fetch_page(base, params, budget, before_read)
             for item in items:
                 budget.check_deadline()
                 if (not isinstance(item,dict) or item.get("kind","calendar#event") != "calendar#event"
@@ -315,8 +310,78 @@ class GoogleWindowReadAdapter:
                 last_start = start
                 events.append(event)
             if next_page is None:
+                if protect_family:
+                    params.pop("pageToken", None)
+                    events = self._protect_events(events, base, params, budget, before_read)
                 return CompleteWindowBatch(source.source_id,window,tuple(events),budget._complete_usage())
             if next_page in pages:
                 raise CalendarError("calendar.invalid_window_pagination")
             pages.add(next_page)
             params["pageToken"] = next_page
+
+    def _fetch_page(self, base, params, budget, before_read):
+        budget.check_request()
+        url = validate_https(base+"?"+urlencode(params),HOSTS)
+        # Deliberately OUTSIDE checked_read's availability catch. Durable
+        # authentication/audit exceptions must propagate as their exact objects.
+        callback_result = before_read()
+        if callback_result is not None:
+            if inspect.iscoroutine(callback_result):
+                callback_result.close()
+            raise CalendarError("calendar.sync_before_read_required")
+        timeout,byte_cap,permit = budget.claim_request()
+        try:
+            response = checked_read(_TimedTransport(self._transport,timeout,byte_cap),"GET",url,
+                                    headers={"Accept":"application/json"})
+        except Exception:
+            budget.fail_request(permit)
+            raise
+        budget.accept_response(len(response.body),permit)
+        if response.status in {401,403}:
+            raise CalendarError("calendar.provider_access_denied")
+        if response.status != 200:
+            raise CalendarError("calendar.window_provider_unavailable")
+        return _page(response.body, budget.limits.page_size, budget)
+
+    def _protect_events(self, events, base, params, budget, before_read):
+        # Expanded instances can have a different title/visibility from their
+        # master. Read one bounded, unexpanded list for the same window, never
+        # a URL derived from an event. Share the original budget and source gate.
+        from .https_read import SERIES_FIELDS
+
+        needed = {e.identity.series_id for e in events if e.identity.series_id}
+        public_series = set()
+        if needed:
+            params = dict(params, singleEvents="false", fields=SERIES_FIELDS)
+            del params["orderBy"]
+            pages, seen = set(), set()
+            while True:
+                items, token = self._fetch_page(base, params, budget, before_read)
+                for item in items:
+                    budget.check_deadline()
+                    if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                        raise CalendarError("calendar.invalid_window_event_schema")
+                    key = item["id"]
+                    if key not in needed:
+                        continue
+                    if key in seen:
+                        raise CalendarError("calendar.duplicate_window_identity")
+                    seen.add(key)
+                    if (isinstance(item.get("recurrence"), list) and item["recurrence"]
+                            and "recurringEventId" not in item
+                            and item.get("status") in ("confirmed", "tentative")
+                            and item.get("visibility", "default") in ("default", "public")
+                            and not _protected_title(item.get("summary"))):
+                        public_series.add(key)
+                if token is None:
+                    break
+                if token in pages:
+                    raise CalendarError("calendar.invalid_window_pagination")
+                pages.add(token)
+                params["pageToken"] = token
+
+        # A missing master, e.g. a moved exception, is private. Never lower a
+        # provider privacy classification or treat an exception as authorization.
+        return [replace(e, provider_private=True)
+                if _protected_title(e.title) or (e.identity.series_id and e.identity.series_id not in public_series)
+                else e for e in events]

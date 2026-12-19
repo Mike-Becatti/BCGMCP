@@ -828,6 +828,62 @@ def _decode_sharing_review(raw):
     return obj
 
 
+def _select_family_calendar(batch):
+    from .integrations.calendar.google_oauth_contracts import GoogleCalendarRole
+    # Need private-event visibility to distinguish AW from a redacted busy slot.
+    # The OAuth scopes remain read-only even when the account owns this calendar.
+    choices = [c for c in batch.choices if c.access_role in
+               {GoogleCalendarRole.OWNER, GoogleCalendarRole.WRITER}]
+    if not choices:
+        print("No eligible calendar. Connect the account that can see private event details.")
+        _fail()
+    for index, choice in enumerate(choices, 1):
+        print(f"{index}. {choice.label}")
+    number = input("Select the single shared family calendar by number: ").strip()
+    if not re.fullmatch("[1-9][0-9]*", number) or int(number) > len(choices):
+        _fail()
+    return (choices[int(number) - 1].provider_calendar_id,)
+
+
+def family_calendar_rows(members, source, parent_ids):
+    """One household calendar. Bind the two reviewed people by principal UUID."""
+    from .security.calendar_access import CalendarAccessLevel as Level, CalendarAccessRow
+    from .security.models import MembershipRole
+    by_id = {m.principal_id: m for m in members}
+    if (len(members) != 5 or len(by_id) != 5 or len(parent_ids) != 2 or len(set(parent_ids)) != 2
+            or any(not m.active or m.role in {MembershipRole.GUEST, MembershipRole.SERVICE_ACCOUNT}
+                   for m in members)
+            or any(pid not in by_id or by_id[pid].role in {MembershipRole.CHILD_MEMBER, MembershipRole.TEEN_MEMBER}
+                   for pid in parent_ids)
+            or source.resource.sharing_scope is not SharingScope.HOUSEHOLD):
+        _fail()
+    return tuple(CalendarAccessRow(m.principal_id, source.source_id, source.provider_source_key,
+        Level.DETAILS if m.principal_id in parent_ids else Level.TITLES,
+        Level.DETAILS if m.principal_id in parent_ids else Level.HIDDEN) for m in members)
+
+
+def _family_review(members, catalogue):
+    if len(catalogue) != 1:
+        _fail()
+    source = catalogue[0]
+    print("Family calendar: " + source.interpretation.label)
+    print("Parents see the full calendar. Kids see ordinary times and titles only.")
+    print("AW, private, confidential and unclassified entries are hidden from Kids.")
+    for index, member in enumerate(members, 1):
+        print(f"{index}. {member.display_name} ({member.login})")
+    numbers = input("Two parent numbers, comma separated: ").split(",")
+    if len(numbers) != 2 or any(not re.fullmatch("[1-5]", n.strip()) for n in numbers) or len(members) != 5:
+        _fail()
+    parents = tuple(members[int(n) - 1].principal_id for n in numbers)
+    rows = family_calendar_rows(members, source.binding, parents)
+    for member, row in zip(members, rows):
+        group = "Parent" if row.member_principal_id in parents else "Kid"
+        print(f"{group} | {member.display_name} ({member.login})")
+    if input("Verify the calendar and both parent logins. Type PREPARE to save this review only: ") != "PREPARE":
+        _fail()
+    return rows
+
+
 def main(argv=None):
     """Run only inside the isolated reviewed operator launcher, never family startup."""
     logging.disable(sys.maxsize)  # BEFORE optional SDK imports/credential handling
@@ -837,43 +893,19 @@ def main(argv=None):
         return 2
     def present(url):
         print('Open this consent URL in your local browser. Do not copy it into chat.\n'+url,flush=True)
-    def select(batch):
-        for i, choice in enumerate(batch.choices,1): print(str(i)+': '+choice.label)
-        values = input('Calendar numbers, comma separated: ').split(',')
-        if not values or any(re.fullmatch('[1-9][0-9]*',v) is None for v in values): _fail()
-        indices = tuple(int(v)-1 for v in values)
-        if len(set(indices)) != len(indices) or any(i >= len(batch.choices) for i in indices): _fail()
-        return tuple(batch.choices[i].provider_calendar_id for i in indices)
     def custodian(members):
         for i,m in enumerate(members,1):print(str(i)+': '+m.display_name+' ('+m.login+')')
         value=input('Credential custodian number: ')
         if re.fullmatch('[1-9][0-9]*',value) is None or int(value)>len(members):_fail()
         return members[int(value)-1].principal_id
-    def sharing(members,catalogue):
-        from .security.calendar_access import CalendarAccessLevel,CalendarAccessRow
-        levels=tuple(CalendarAccessLevel);rows=[]
-        for source in catalogue:
-            for member in members:
-                print(source.interpretation.label+' / '+member.display_name+' ('+member.login+')')
-                values=[]
-                for prompt in ('Normal level 0 Hidden, 1 Busy, 2 Titles, 3 Details [0]: ',
-                               'Private level 0 Hidden, 1 Busy, 2 Titles, 3 Details [0]: '):
-                    value=input(prompt) or '0'
-                    if value not in {'0','1','2','3'}:_fail()
-                    values.append(int(value))
-                if values[1]>values[0]:_fail()
-                print('Review: normal '+levels[values[0]].value+', private '+levels[values[1]].value)
-                rows.append(CalendarAccessRow(member.principal_id,source.binding.source_id,source.binding.provider_source_key,
-                    levels[values[0]],levels[values[1]]))
-        return tuple(rows)
     try:
         operator = GoogleCalendarOperator(enabled=True)
         if args==['initialize']:result=operator.initialize(select_custodian=custodian)
-        elif args==['prepare-sharing']:result=operator.prepare_sharing(select_rows=sharing)
+        elif args==['prepare-sharing']:result=operator.prepare_sharing(select_rows=_family_review)
         elif args==['apply-sharing']:result=operator.apply_sharing()
         elif args==['reconnect']:result=operator.reconnect(present_consent=present)
         elif args==['refresh']:result=operator.refresh()
-        else:result=operator.connect(present_consent=present,select_calendars=select)
+        else:result=operator.connect(present_consent=present,select_calendars=_select_family_calendar)
         print(result.state)
         return 0
     except GoogleOperatorError as error:

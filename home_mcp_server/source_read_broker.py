@@ -300,7 +300,8 @@ class GoogleReadBroker:
         def before_read():
             self._source_gate(context, spec)  # Outside Domain provider-availability catch.
 
-        batch = adapter.read_window(window, budget=budget, before_read=before_read)
+        batch = adapter.read_window(window, budget=budget, before_read=before_read,
+                                    protect_family=True)
         resources = tuple(classify_event_resource(source, event) for event in batch.events)
         levels = self._levels(context, resources, maximum_projection)
         items = []

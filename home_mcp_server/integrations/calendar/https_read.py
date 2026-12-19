@@ -20,6 +20,7 @@ from .transport import ReadResponse
 _HOST = "www.googleapis.com"
 _TOKEN = re.compile(rb"[A-Za-z0-9._~+/\-]+=*")
 _INSTANT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:Z|[+-][0-9]{2}:[0-9]{2})")
+SERIES_FIELDS = "kind,accessRole,nextPageToken,items(id,summary,status,visibility,recurrence,recurringEventId)"
 _REQUIRED = frozenset({"singleEvents", "timeMin", "timeMax", "orderBy", "showDeleted", "timeZone", "maxResults"})
 
 
@@ -72,10 +73,16 @@ class GoogleHttpsReadTransport:
             pairs = parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True,
                               encoding="utf-8", errors="strict", max_num_fields=8)
             params = dict(pairs)
-            if (len(params) != len(pairs) or not _REQUIRED <= params.keys()
-                    or params.keys() - _REQUIRED - {"pageToken"}
-                    or params["singleEvents"] != "true" or params["showDeleted"] != "false"
-                    or params["orderBy"] != "startTime" or params["timeZone"] != self.source.timezone_name
+            # Only the two closed query shapes used by the agenda are allowed.
+            if params.get("singleEvents") == "false" and params.get("fields") == SERIES_FIELDS:
+                required = (_REQUIRED - {"orderBy"}) | {"fields"}
+            elif params.get("singleEvents") == "true" and params.get("orderBy") == "startTime":
+                required = _REQUIRED
+            else:
+                raise ValueError
+            if (len(params) != len(pairs) or not required <= params.keys()
+                    or params.keys() - required - {"pageToken"}
+                    or params["showDeleted"] != "false" or params["timeZone"] != self.source.timezone_name
                     or not re.fullmatch(r"[1-9][0-9]{0,2}", params["maxResults"])
                     or int(params["maxResults"]) > 250):
                 raise ValueError

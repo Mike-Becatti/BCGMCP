@@ -1,5 +1,6 @@
 #Requires -Version 7.0
 # Public dummy Windows tests. No Docker Engine, provider or production input.
+param([string]$PythonExecutable)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path (Join-Path $PSScriptRoot '../../../..')).Path
 $deploy=Join-Path $PSScriptRoot '..'
@@ -73,7 +74,8 @@ if($apply.Interactive -or $apply.Arguments -contains '--publish' -or $apply.Argu
 if($apply.Arguments -cnotcontains "type=bind,source=$exchange,target=/operator-exchange"){throw 'Apply exchange missing'}
 $reconnect=Get-GoogleOperatorPlan -Command reconnect -Image $image
 if(-not $reconnect.Interactive -or $reconnect.Arguments -cnotcontains '127.0.0.1:8765:8765'){throw 'Reconnect private console shape wrong'}
-$python=(Resolve-Path (Join-Path $deploy '../backend/.venv/Scripts/python.exe')).Path
+if (-not $PythonExecutable) { $PythonExecutable = Join-Path $deploy '../backend/.venv/Scripts/python.exe' }
+$python=(Resolve-Path -LiteralPath $PythonExecutable).Path
 $resources=Join-Path $public 'public-docker/resources'
 $null=[IO.Directory]::CreateDirectory((Join-Path $resources 'bin'))
 $null=[IO.Directory]::CreateDirectory((Join-Path $resources 'cli-plugins'))

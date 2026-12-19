@@ -295,6 +295,116 @@ class GoogleReadBrokerTests(unittest.TestCase):
         self.assertEqual(len(batches),3);self.assertEqual(len(formatted),1);self.assertEqual(outputs,[])
         self.assertEqual(self.secrets.calls,[]);self.assertEqual(self.wire.calls,[])
 
+    def family_setup(self):
+        from .security.test_calendar_access import member, compile_value, fixture as policy_fixture
+        from home_mcp_server.google_calendar_operator import family_calendar_rows
+        from home_mcp_server.security.models import MembershipRole
+        base, _, registry = policy_fixture()
+        people = tuple(member(UUID(int=i), role) for i, role in enumerate((
+            MembershipRole.SUPER_ADMIN, MembershipRole.ADULT_MEMBER, MembershipRole.ADULT_MEMBER,
+            MembershipRole.ADULT_MEMBER, MembershipRole.TEEN_MEMBER), 10))
+        base = replace(base, members=people, household_id=self.spec.binding.account.household_id)
+        binding = replace(self.spec.binding, resource=replace(self.spec.binding.resource, owner_principal_id=None))
+        self.spec = replace(self.spec, binding=binding)
+        parents = (people[0].principal_id, people[2].principal_id)
+        rows = family_calendar_rows(people, binding, parents)
+        policy = compile_value(base, (binding,), registry, rows).candidate_policy
+        config = replace(base, policy=policy)
+        self.store = make_store(Path(self.temp.name)/'family.sqlite3', config)
+        self.kernel = PolicySecurityKernel(registry, PolicyEngine(policy))
+        self.coordinator = SqliteProposalCoordinator(self.store, self.kernel)
+        self.security = FamilySecurityDependencies(None, self.kernel, SqliteAuditAdapter(self.store,registry),
+                                                   self.coordinator)
+        self.tools = GoogleReadTools('home_google_source_view', 'home_google_read_details',
+                                     'home_google_read_summary', 'home_google_read_freebusy')
+        self.broker = self.make_broker()
+        return people, parents
+
+    def test_family_privacy_all_five_logins_day_week_and_all_projections(self):
+        people, parents = self.family_setup()
+        def occurrence(key, series):
+            return dict(event(key), recurringEventId=series, originalStartTime={'dateTime':'2026-01-03T10:00:00Z'},
+                        summary='Renamed ' + key)
+        def master(series, title, visibility='default'):
+            return dict(event(series), summary=title, visibility=visibility, recurrence=['RRULE:FREQ=WEEKLY'])
+        protected = [
+            dict(event('exact'), summary='AW'), dict(event('variant'), summary='  aW - appointment'),
+            dict(event('private'), summary='Secret', visibility='private'),
+            dict(event('confidential'), summary='More', visibility='confidential'),
+            dict(event('redacted'), summary=None), occurrence('exception','series'),
+            occurrence('moved','missing'), occurrence('renamed','private-series'),
+            dict(occurrence('one-off','ordinary'), summary='AW',
+                 originalStartTime={'dateTime':'2026-01-02T10:00:00Z'}),
+        ]
+        for index, item in enumerate(protected, 12):
+            item['start']['dateTime'] = f'2026-01-03T{index}:00:00Z'
+            item['end']['dateTime'] = f'2026-01-03T{index}:30:00Z'
+        ordinary = [dict(event('one'),summary='Away game'), occurrence('practice','ordinary')]
+        for person in people:
+            self.context = self.store.context_for_login(person.login, now=NOW)
+            for kind in (WindowKind.DAY, WindowKind.WEEK):
+                for ceiling in Projection:
+                    with self.subTest(member=person.display_name, kind=kind, ceiling=ceiling):
+                        self.wire.pages = [page(ordinary + protected), page([master('series','AW')],'next'),
+                            page([master('ordinary','Practice'),master('private-series','Trip','private')])]
+                        raw = self.broker.read_calendar(self.context, self.spec.binding.source_id,
+                            chosen_date=date(2026,1,3), kind=kind, maximum_projection=ceiling)
+                        items = json.loads(raw)['items']
+                        self.assertFalse(self.wire.pages)
+                        if person.principal_id in parents:
+                            self.assertEqual(len(items),len(protected)+2)
+                            if ceiling is Projection.DETAILS:
+                                self.assertIn(b'"AW"',raw)
+                                self.assertIn(b'Renamed exception',raw)
+                        else:
+                            self.assertEqual(len(items),2)
+                            self.assertNotIn(b'Authorized notes',raw)
+                            self.assertNotIn(b'Authorized place',raw)
+                            for item in protected:
+                                self.assertNotIn(str(EventIdentity(self.spec.binding.source_id,item['id']).event_id).encode(),raw)
+                                self.assertNotIn(item['start']['dateTime'].encode(),raw)
+                            if ceiling is not Projection.FREEBUSY:
+                                self.assertEqual([i['title'] for i in items],['Away game','Renamed practice'])
+
+    def test_google_calendar_selection_and_family_review(self):
+        from types import SimpleNamespace
+        from home_mcp_server.google_calendar_operator import _select_family_calendar, _family_review, GoogleOperatorError
+        from home_mcp_server.integrations.calendar.google_oauth_contracts import GoogleCalendarRole
+        batch = SimpleNamespace(choices=[SimpleNamespace(access_role=role, label="Example", provider_calendar_id=role.value)
+                                        for role in GoogleCalendarRole])
+        people, parents = self.family_setup()
+        with patch('builtins.print'), patch('builtins.input', side_effect=['1', '1, 3', 'PREPARE']):
+            self.assertEqual(_select_family_calendar(batch), ('owner',))
+            rows = _family_review(people, (self.spec,))
+            self.assertEqual(tuple(r.member_principal_id for r in rows if r.private_ceiling.value=='details'), parents)
+        with patch('builtins.print'), patch('builtins.input',return_value='3'):
+            with self.assertRaises(GoogleOperatorError):
+                _select_family_calendar(batch)
+        with patch('builtins.print'), patch('builtins.input',side_effect=['1,3','']):
+            with self.assertRaises(GoogleOperatorError):
+                _family_review(people, (self.spec,))
+
+    def test_provider_redaction_or_failed_master_check_cannot_publish_partial_agenda(self):
+        from home_mcp_server.integrations.calendar.models import CalendarError
+        for role in ('reader','freeBusyReader','writerWithoutPrivateAccess',None):
+            self.wire.pages=[json.dumps({'kind':'calendar#events','items':[dict(event('busy'),summary='Busy')],
+                                         'accessRole':role}).encode()]
+            with self.assertRaises(CalendarError):
+                self.read()
+        self.wire.pages=[page([event('ordinary'),dict(event('recurring'),recurringEventId='series',
+                           originalStartTime={'dateTime':'2026-01-03T10:00:00Z'})]),b'failed master lookup']
+        with self.assertRaises(CalendarError):
+            self.read(encode_response=lambda _:self.fail('partial result'))
+
+    def test_family_review_requires_two_distinct_eligible_people(self):
+        from home_mcp_server.google_calendar_operator import family_calendar_rows, GoogleOperatorError
+        people, parents = self.family_setup()
+        for pair in (parents[:1], parents[:1]*2, (parents[0],uuid4()), (parents[0],people[-1].principal_id)):
+            with self.assertRaises(GoogleOperatorError):
+                family_calendar_rows(people,self.spec.binding,pair)
+        shuffled = family_calendar_rows(people[::-1],self.spec.binding,parents)
+        self.assertEqual({r.member_principal_id for r in shuffled if r.private_ceiling.value=='details'},set(parents))
+
     def test_actual_adapter_transport_and_projection_fallback_no_provider_ids(self):
         result=json.loads(self.read())
         self.assertEqual([v['projection'] for v in result['items']],['summary','freebusy'])
