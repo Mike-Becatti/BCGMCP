@@ -350,9 +350,21 @@ with tempfile.TemporaryDirectory(dir="/tmp") as temp:
     for directory in ("data","security","delivery","activation"):
         shutil.copytree("/" + directory, scratch / directory, symlinks=True)
     env = dict(os.environ, **{k: str(scratch / v) for k,v in paths.items()})
+    # Linux permissions are enforced in tmpfs. The destination is the
+    # pre-verified private Windows ACL directory, where chmod is unsupported.
+    env["HOME_PWA_BACKUP_DIR"] = str(Path(temp) / "signed")
     backup = subprocess.run([sys.executable,"-m","family_pwa.verified_start","backup"],
                             env=env, capture_output=True, check=True)
-    recovery, = Path("/backups").glob("recovery-*")
+    signed, = Path(env["HOME_PWA_BACKUP_DIR"]).glob("recovery-*")
+    recovery = Path("/backups") / signed.name
+    recovery.mkdir(mode=0o700)
+    for entry in signed.iterdir():
+        if not entry.is_file() or entry.is_symlink():
+            raise SystemExit(1)
+        with entry.open("rb") as source, (recovery / entry.name).open("xb") as dest:
+            shutil.copyfileobj(source, dest)
+            dest.flush()
+            os.fsync(dest.fileno())
     # Use the same installed restore tool to validate the signature and all
     # three files before allowing publication. Never restore into live roots.
     target = Path(temp) / "verify"
@@ -366,6 +378,17 @@ with tempfile.TemporaryDirectory(dir="/tmp") as temp:
     if not (target / "activation/current.json").is_file():
         raise SystemExit(1)
 sys.stdout.buffer.write(backup.stdout)
+'@
+}
+
+function Get-GoogleSharingInitProgram {
+    # Resolve the same file-backed task credentials as a regular family child.
+    @'
+import os,runpy,sys
+from family_pwa.mcp import family_child_environment
+os.environ.update(family_child_environment())
+sys.argv=["family_pwa.verified_start","source-read-init"]
+runpy.run_module("family_pwa.verified_start",run_name="__main__")
 '@
 }
 
@@ -386,6 +409,7 @@ function Invoke-GoogleSharingCompose {
         $command=switch($Operation){check{'source-read-check'}backup{'backup'}init{'source-read-init'}}
         $arguments+=@('run','--rm','--no-deps','--pull','never','-T','--interactive=false','--user','10001:10001','--entrypoint','python',$service)
         if($Operation -ceq 'backup'){$arguments+=@('-B','-c',(Get-GoogleSharingBackupProgram),'backup')}
+        elseif($Operation -ceq 'init'){$arguments+=@('-B','-c',(Get-GoogleSharingInitProgram),$command)}
         else{$arguments+=@('-m','family_pwa.verified_start',$command)}
         if($Operation -ceq 'backup'){$reply=Invoke-GoogleOperatorDocker -Executable $Context.Docker -Arguments $arguments -Backup @bindings}
         else{$expected=if($Operation -ceq 'check'){'source_stores_checked_NOT_ready'}else{'source_runtime_initialized_NOT_ready'};$reply=Invoke-GoogleOperatorDocker -Executable $Context.Docker -Arguments $arguments -Refresh -ExpectedStatus $expected @bindings}
@@ -511,6 +535,7 @@ function Invoke-GoogleSharing {
     try{
         $stopping=$true;Stop-GoogleSharingOwnedWriters $context
         $null=Invoke-GoogleSharingCompose -Context $context -Operation check
+        Assert-GoogleSharingParent (Join-Path $run 'backups')
         $backup=Invoke-GoogleSharingCompose -Context $context -Operation backup
         if($backup -cnotmatch '^recovery-[0-9]{8}T[0-9]{12}Z$' -or -not [IO.File]::Exists((Join-Path $run ('backups/'+$backup+'/manifest.hmac')))){throw 'Signed backup evidence unavailable.'}
         $exchange=Join-Path $run 'exchange'

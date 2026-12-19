@@ -49,6 +49,14 @@ The private Google review is tied to a particular access version. Before stoppin
 
 After the writers stop, the installed app image copies the four read-only directories to temporary memory, creates a coordinated signed backup in the protected run folder and tests restoring all three databases into temporary memory. The backup job has no network. A failed check leaves the review unapplied if the operator has not exported yet. On any failure inspect the last completed step, stopped services and protected recovery evidence before proceeding. For the first release, confirm removal of any separate Kid access in Google before considering privacy verified.
 
+## First release operation
+
+The signed backup is produced on a Linux memory filesystem so owner-only permissions work. The three database files and signed manifest are copied to the private, ACL-checked Windows backup directory. The restore test reads those actual files. Initialization uses the same file-backed task credentials as the normal family app child. No task credentials belong in Compose environment files.
+
+**Do not run initial activation again for routine renewal.** The limited Windows task `BCG Home Calendar Refresh` uses PowerShell 7 and the protected `%LOCALAPPDATA%\BCGHomeCalendar` directory. It checks every 15 minutes and skips publication if a success occurred less than 25 minutes ago. It requires the Windows user to be signed in and Docker Desktop running. It uses no stored Windows password. The script checks the operator helper hash, app image and read-only source volume. Review and update its pins with future releases.
+
+Check the last result with `Get-ScheduledTaskInfo -TaskName 'BCG Home Calendar Refresh'`. A zero result means success or a recent successful renewal. Check freshness in `last-refresh.utc` (Unix seconds). Code 10 indicates a preflight or local lock problem. Code 20 or a lingering `refresh.pending` requires operator investigation. Do not delete the marker to force a retry. Review the operator state and reconcile pending publication first. A Google grant that expires or is revoked requires human attention.
+
 ## Local image evidence
 
 The private operator uses commit `061a73d0025d797896430d59a6f689ab296bbd6d`. The app was packaged from commit `4334c344b8775d3ee93143ced7d567dd5502be9c`. The helper checks both local image digests and their source revision. Both images reuse earlier pinned local layers and replace the Python Home package. The app package, backend and built frontend were compared with the worktree, allowing for text line endings.
