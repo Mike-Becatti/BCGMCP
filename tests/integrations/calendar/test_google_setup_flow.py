@@ -129,7 +129,11 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(importlib.metadata.version("google-auth"),"2.63.5")
         flow=self.flow()
         self.assertEqual(flow._libraries[0].__module__,"google_auth_oauthlib.flow")
-        self.assertIn("google-oauth-operator-test-env",str(Path(sys.modules["google_auth_oauthlib.flow"].__file__).resolve()))
+        origin=Path(sys.modules["google_auth_oauthlib.flow"].__file__).resolve()
+        if root == Path("/app") and sys.platform=="linux":
+            self.assertEqual(origin, Path("/usr/local/lib/python3.12/site-packages/google_auth_oauthlib/flow.py"))
+        else:
+            self.assertIn("google-oauth-operator-test-env",str(origin))
         logging.disable(0)
         try: self.denied(self.flow)
         finally: logging.disable(sys.maxsize)

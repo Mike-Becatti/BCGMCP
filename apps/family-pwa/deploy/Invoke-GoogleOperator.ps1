@@ -279,6 +279,10 @@ function Invoke-GoogleOperatorDocker {
                     $matched=@($allowedStatuses|Where-Object {$captured.Output -ceq ($_+"`n") -or $captured.Output -ceq ($_+"`r`n")})
                     if ($exitCode -eq 0 -and -not $captured.Overflow -and $captured.ErrorText.Length -eq 0 -and $matched.Count -eq 1) {
                         $safeOutput = $matched[0]
+                    } elseif ($successLine -ceq 'access_published_activation_not_verified' -and
+                              $exitCode -in (31..36) -and -not $captured.Overflow -and
+                              $captured.ErrorText.Length -eq 0 -and $captured.Output.Length -eq 0) {
+                        $safeOutput = 'renewal_status_' + $exitCode
                     } else {
                         $exitCode = 1; $safeOutput = 'operator_refresh_needs_attention'
                     }
@@ -457,6 +461,9 @@ function Invoke-GoogleOperator {
         throw
     }
     if ($Command -cin @('refresh','apply-sharing')) {
+        if ($Command -ceq 'refresh' -and $result.ExitCode -in (31..36) -and $result.Output -ceq ('renewal_status_' + $result.ExitCode)) {
+            throw ('renewal_status_' + $result.ExitCode)
+        }
         if ($result.ExitCode -ne 0) { throw 'operator_refresh_needs_attention; do not automatically retry an uncertain operation.' }
         if($Command -ceq 'refresh' -and $result.Output -cne 'access_published_activation_not_verified'){
             Write-Host 'Expired access state was reconciled. No credentials were renewed. Choose a new refresh or reconnect deliberately.'

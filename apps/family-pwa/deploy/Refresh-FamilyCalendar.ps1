@@ -5,15 +5,19 @@
 param([switch]$CheckOnly)
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
-$operator='home-google-operator@sha256:a325631c0ebf0cede3d93b5f09a9a149fc499974b41c183f382a818856d2c993'
-$appImage='home-family-calendar-candidate@sha256:cdf69df4c3ab9a34879144d1fa9c02638083c4d8373ede8f5df146a7aefbb688'
+$operator='home-google-operator@sha256:5b0b33d1e29a2f7319a5115d9807ac4aecf1a5f7ad9bafece034999214790624'
+$appImage='home-family-calendar-candidate@sha256:3cdde5a49367d3e553df589d4c571477d6f710af0b7838eec24f2f8dea57781c'
 $pending=Join-Path $PSScriptRoot 'refresh.pending'
 $published=Join-Path $PSScriptRoot 'last-refresh.utc'
 try {
     $helper=Join-Path $PSScriptRoot 'Invoke-GoogleOperator.ps1'
-    if((Get-FileHash -LiteralPath $helper).Hash -cne 'C359B2E510FDB095D278DF495E716786D93815622B3773F91A6D2C7B8ABA888A'){exit 10}
+    if((Get-FileHash -LiteralPath $helper).Hash -cne '0FA0BD3AA6AF8E94F5AA4F81D37FED1154946779CA4A39B29286B8699875F654'){exit 10}
     . $helper
-    if(Test-Path -LiteralPath $pending){exit 20}
+    if(Test-Path -LiteralPath $pending){
+        $status=[IO.File]::ReadAllText($pending)
+        if($status -cmatch '^3[1-6]$'){exit ([int]$status)}
+        exit 20
+    }
     $engine=(Get-Command docker.exe -CommandType Application).Source
     $services=Get-GoogleFamilyInventory -Executable $engine
     $source=@($services.app.mounts|Where-Object target -CEQ '/source-read')
@@ -38,4 +42,11 @@ try {
     [IO.File]::WriteAllText($published,$now.ToUnixTimeSeconds().ToString())
     [IO.File]::Delete($pending)
     exit 0
-} catch {exit 20}
+} catch {
+    if($_.Exception.Message -cmatch '^renewal_status_(3[1-6])$'){
+        $status=$Matches[1]
+        [IO.File]::WriteAllText($pending,$status)
+        exit ([int]$status)
+    }
+    exit 20
+}
