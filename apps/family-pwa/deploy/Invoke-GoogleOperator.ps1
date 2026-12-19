@@ -209,7 +209,7 @@ function Invoke-GoogleOperatorDocker {
     param([string]$Executable, [string[]]$Arguments, [switch]$Interactive, [switch]$Refresh,
           [ValidateSet('access_published_activation_not_verified','sharing_exported_NOT_restarted','source_stores_checked_NOT_ready','source_runtime_initialized_NOT_ready')]
           [string]$ExpectedStatus='access_published_activation_not_verified',[switch]$Backup,
-          [string]$SourceAppImage,[string]$SourceIngressImage)
+          [string]$SourceAppImage,[string]$SourceIngressImage,[string]$TaskBoard,[string]$TaskImage)
     if ($Interactive -and ($Refresh -or $Backup)) { throw 'Invalid operator output mode.' }
     # Never inherit a remote Docker context, registry credentials, proxy or provider variables.
     $directory = Join-Path ([System.IO.Path]::GetTempPath()) ('home-google-docker-' + [guid]::NewGuid().ToString('N'))
@@ -235,6 +235,11 @@ function Invoke-GoogleOperatorDocker {
         $start.Environment['DOCKER_CLI_HINTS'] = 'false'
         if($SourceAppImage -or $SourceIngressImage){
             foreach($reference in @($SourceAppImage,$SourceIngressImage)){if($reference -cnotmatch '^[a-z0-9]+(?:[._/-][a-z0-9]+)*@sha256:[0-9a-f]{64}$'){throw 'Invalid approved source image binding.'}}
+            if($TaskBoard -cnotmatch '^[a-f0-9]{24}$' -or $TaskImage -cnotmatch '^sha256:[0-9a-f]{64}$'){throw 'Missing existing task bindings.'}
+            $start.Environment['HOME_MCP_TRELLO_BOARD_ID']=$TaskBoard
+            $start.Environment['HOME_PWA_TASKS_IMAGE']=$TaskImage
+            # The running Tailscale sidecar is owned by a separate Compose file.
+            $start.Environment['COMPOSE_IGNORE_ORPHANS']='1'
             $start.Environment['HOME_PWA_SOURCE_APP_IMAGE']=$SourceAppImage
             $start.Environment['HOME_PWA_SOURCE_INGRESS_IMAGE']=$SourceIngressImage
         }

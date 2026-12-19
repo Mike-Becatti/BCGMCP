@@ -41,6 +41,14 @@ A browser redirect alone does not prove a connection. On error share only the fi
 - Use the reviewed signed backup and activation workflow. Confirm token freshness before applying. Set up monitored refresh separately with the private operator after Google consent. The connection helper creates no schedule. Plan for session revocation and manual recovery on partial publication. Do not simply point an older image at changed policy or data.
 - Verify real device sign-in, ordinary and protected instances for both groups, loss of access, a token refresh, app restart, and existing task workflows. Test the Day and Week API results directly. Do not share protected screenshots or export the calendar to an agent.
 
+## Windows activation details
+
+The live app uses the login, chat-readonly and task overlays. Delivery uses delivery, delivery-auto and tasks. The maintenance launcher combines those five files and reads only the locked board ID from the existing app. Do not put a Todoist token in the environment file to satisfy the generic Compose configuration. The existing file-based credentials remain in place. All three replacement services must retain their original policy bindings. Only the app gets the read-only source volume.
+
+The private Google review is tied to a particular access version. Before stopping services check the review against the current policy, registry and access lifetime. If the grant has expired, refresh using the private operator and prepare a fresh review with `-RunSetup -StartAt Review` before maintenance. Do not refresh during a maintenance window. After launch, verify refresh before relying on ongoing availability.
+
+After the writers stop, the installed app image copies the four read-only directories to temporary memory, creates a coordinated signed backup in the protected run folder and tests restoring all three databases into temporary memory. The backup job has no network. A failed check leaves the review unapplied if the operator has not exported yet. On any failure inspect the last completed step, stopped services and protected recovery evidence before proceeding. For the first release, confirm removal of any separate Kid access in Google before considering privacy verified.
+
 ## Local image evidence
 
 The private operator uses commit `061a73d0025d797896430d59a6f689ab296bbd6d`. The app was packaged from commit `4334c344b8775d3ee93143ced7d567dd5502be9c`. The helper checks both local image digests and their source revision. Both images reuse earlier pinned local layers and replace the Python Home package. The app package, backend and built frontend were compared with the worktree, allowing for text line endings.

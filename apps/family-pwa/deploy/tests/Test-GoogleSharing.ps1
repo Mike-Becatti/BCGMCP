@@ -125,7 +125,7 @@ $script:RealProcessInvoker=${function:Invoke-GoogleOperatorDocker}
 $script:rows.Remove($writerId)
 $script:runs=0
 function Invoke-GoogleOperatorDocker {
- param([string]$Executable,[string[]]$Arguments,[switch]$Interactive,[switch]$Refresh,[string]$ExpectedStatus,[switch]$Backup,[string]$SourceAppImage,[string]$SourceIngressImage)
+ param([string]$Executable,[string[]]$Arguments,[switch]$Interactive,[switch]$Refresh,[string]$ExpectedStatus,[switch]$Backup,[string]$SourceAppImage,[string]$SourceIngressImage,[string]$TaskBoard,[string]$TaskImage)
  if($Arguments[2] -ceq 'image'){return [pscustomobject]@{ExitCode=0;Output=('sha256:'+('d'*64))}}
  if($Arguments[2] -ceq 'volume'){
   if($Arguments[3] -ceq 'ls'){$filter=$Arguments[[Array]::IndexOf($Arguments,'--filter')+1];return [pscustomobject]@{ExitCode=0;Output=(($filter -replace '^name=\^','') -replace '\$$','')}}
@@ -172,7 +172,10 @@ function Reset-SharingFlow {
 function Get-GoogleDockerMetadata {
  param([string]$Executable,[string[]]$Arguments)
  if($Arguments[0] -ceq 'image'){return ('sha256:'+($Arguments[-1] -split '@sha256:')[1])}
- if($Arguments[0] -ceq 'network'){return (@{internal=($script:fail -ceq 'internal');project='home-family-pwa';network='app-egress'}|ConvertTo-Json -Compress)}
+ if($Arguments[0] -ceq 'network'){
+  $rendered=$Arguments[3] -replace '\{\{json [^}]+\}\}', 'false'
+  $null=$rendered|ConvertFrom-Json
+  return (@{internal=($script:fail -ceq 'internal');project='home-family-pwa';network='app-egress'}|ConvertTo-Json -Compress)}
  if($Arguments[0] -ceq 'volume'){
   if($Arguments -contains '{{.Mountpoint}}'){return '/volumes/home-source-reads'}
   $name=$Arguments[-1];$role=switch($name){'home-google-operator-private'{'private'}'home-google-operator-key'{'key'}'home-source-reads'{'sources'}}
@@ -184,6 +187,7 @@ function Get-GoogleDockerMetadata {
   return (($values|ForEach-Object id)-join "`n")
  }
  if($Arguments[0] -ceq 'inspect'){
+  if($Arguments[2] -like '*HOME_MCP_TRELLO_BOARD_SHORT_LINK*'){return 'a'*24}
   if($Arguments[2] -ceq '{{json .State.Health.Status}}'){if($script:fail -ceq 'health'){throw 'synthetic health metadata failure'};return '"healthy"'}
   return ($script:rows[$Arguments[-1]]|ConvertTo-Json -Depth 12 -Compress)
  }
@@ -194,7 +198,7 @@ function Get-GoogleDockerMetadata {
  throw 'Unexpected fake metadata operation'
 }
 function Invoke-GoogleOperatorDocker {
- param([string]$Executable,[string[]]$Arguments,[switch]$Interactive,[switch]$Refresh,[string]$ExpectedStatus,[switch]$Backup,[string]$SourceAppImage,[string]$SourceIngressImage)
+ param([string]$Executable,[string[]]$Arguments,[switch]$Interactive,[switch]$Refresh,[string]$ExpectedStatus,[switch]$Backup,[string]$SourceAppImage,[string]$SourceIngressImage,[string]$TaskBoard,[string]$TaskImage)
  if($Executable.EndsWith('icacls.exe',[StringComparison]::OrdinalIgnoreCase)){return (& $script:RealProcessInvoker @PSBoundParameters)}
  if($Arguments[2] -ceq 'image'){return [pscustomobject]@{ExitCode=0;Output=('sha256:'+('3'*64))}}
  if($Arguments[2] -ceq 'volume'){
@@ -202,6 +206,9 @@ function Invoke-GoogleOperatorDocker {
   return [pscustomobject]@{ExitCode=0;Output=(Get-GoogleDockerMetadata -Executable $Executable -Arguments @('volume','inspect','--format','profile',$Arguments[-1]))}
  }
  if($Arguments[2] -ceq 'compose'){
+  if($TaskBoard -cne ('a'*24) -or $TaskImage -cnotmatch '^sha256:[0-9a-f]{64}$'){throw 'Missing task bindings'}
+  $files=@($Arguments|Where-Object {$_ -like '*compose.*yaml'}|ForEach-Object {Split-Path $_ -Leaf})
+  if(($files[0..4] -join ',') -cne 'compose.login.yaml,compose.chat-readonly.yaml,compose.delivery.yaml,compose.delivery-auto.yaml,compose.tasks.yaml'){throw 'Unexpected base deployment'}
   $file=@($Arguments|Where-Object {$_ -like '*images.yaml'})[0];$run=[IO.Path]::GetDirectoryName($file)
   if($Arguments -contains 'up'){
    $script:events.Add('recreate');if($script:events -notcontains 'init'){throw 'Recreated before real init step'}
@@ -231,7 +238,7 @@ function Invoke-GoogleOperatorDocker {
  if($Arguments[2] -ceq 'run' -and $Arguments[-1] -ceq 'apply-sharing'){
   $script:events.Add('export');if($script:fail -ceq 'export'){return [pscustomobject]@{ExitCode=1;Output='operator_needs_attention'}}
   $mount=@($Arguments|Where-Object {$_ -like 'type=bind,*target=/operator-exchange'})[0];$dir=$mount.Substring('type=bind,source='.Length);$dir=$dir.Substring(0,$dir.Length-',target=/operator-exchange'.Length)
-  foreach($pair in @(@('candidate-policy.json',$script:nextPolicy),@('candidate-managed.json',$script:nextManaged))){$path=Join-Path $dir $pair[0];[IO.File]::WriteAllBytes($path,$pair[1]);Set-GoogleSharingProtection -Path $path -ReadOnly}
+  foreach($pair in @(@('candidate-policy.json',$script:nextPolicy),@('candidate-managed.json',$script:nextManaged))){$path=Join-Path $dir $pair[0];[IO.File]::WriteAllBytes($path,$pair[1])}
   return [pscustomobject]@{ExitCode=0;Output='sharing_exported_NOT_restarted'}
  }
  throw 'Unexpected fake executor operation'

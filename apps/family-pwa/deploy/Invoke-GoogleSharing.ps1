@@ -14,6 +14,22 @@ function Get-GoogleSharingHash {
     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes)).ToLowerInvariant()
 }
 
+function Get-GoogleSharingBaseFiles {
+    param([string]$Root)
+    foreach($name in 'compose.login.yaml','compose.chat-readonly.yaml','compose.delivery.yaml','compose.delivery-auto.yaml','compose.tasks.yaml'){
+        Join-Path $Root $name
+    }
+}
+
+function Get-GoogleSharingTaskBoard {
+    param([string]$Docker,[string]$AppId)
+    # Read just the active, non-secret board identifier. Never dump the environment.
+    $format='{{range .Config.Env}}{{if eq (index (split . "=") 0) "HOME_MCP_TRELLO_BOARD_SHORT_LINK"}}{{println (index (split . "=") 1)}}{{end}}{{end}}'
+    $value=(Get-GoogleDockerMetadata -Executable $Docker -Arguments @('inspect','--format',$format,$AppId)).Trim()
+    if($value -cnotmatch '^[a-f0-9]{24}$'){throw 'Expected one locked Trello board ID from the running app.'}
+    return $value
+}
+
 function Get-GoogleSharingComposeData {
     param([string]$AppImage,[string]$IngressImage,[string]$OldAppImageId,[string]$BackupDirectory)
     # DATA ONLY. This neither executes Docker nor establishes ownership, approval,
@@ -24,7 +40,59 @@ function Get-GoogleSharingComposeData {
     if($OldAppImageId -cnotmatch '^sha256:[0-9a-f]{64}$'){throw 'Use the actual old local image configuration ID.'}
     if($BackupDirectory -notmatch '^[A-Za-z]:\\' -or $BackupDirectory -cmatch '["\r\n,]' -or [IO.Path]::GetFullPath($BackupDirectory) -cne $BackupDirectory){throw 'Use a physical absolute private backup destination.'}
     $directory=$BackupDirectory.Replace('\','/')
-    $images="services:`n  app:`n    image: `"$AppImage`"`n    build: !reset null`n  ingress-proxy:`n    image: `"$IngressImage`"`n    build: !reset null`n  delivery-reconciler:`n    image: `"$AppImage`"`n    build: !reset null`n  backup:`n    image: `"$OldAppImageId`"`n    build: !reset null`n    volumes:`n      - type: bind`n        source: `"$directory`"`n        target: /backups`n        bind: {create_host_path: false}`n"
+    # The live login/chat and delivery overlays do not define a backup job.
+    # Keep the old image offline, with only read-only data and the new evidence directory.
+    $images=@"
+services:
+  app:
+    image: "$AppImage"
+    build: !reset null
+  ingress-proxy:
+    image: "$IngressImage"
+    build: !reset null
+  delivery-reconciler:
+    image: "$AppImage"
+    build: !reset null
+  backup:
+    image: "$OldAppImageId"
+    profiles: ["operations"]
+    network_mode: none
+    user: "10001:10001"
+    command: ["python", "-m", "family_pwa.verified_start", "backup"]
+    environment:
+      HOME_PWA_ACTIVATION_MARKER: /activation/current.json
+      HOME_PWA_DATABASE: /data/family-pwa.sqlite3
+      HOME_MCP_SECURITY_DATABASE: /security/security.sqlite3
+      HOME_MCP_SECURITY_DELIVERY_DATABASE: /delivery/delivery.sqlite3
+      HOME_MCP_SECURITY_CONTEXT_KEY_FILE: /run/secrets/security_context_key
+      HOME_MCP_SECURITY_DELIVERY_KEY_FILE: /run/secrets/home-mcp-delivery-key
+      HOME_PWA_BACKUP_DIR: /backups
+      HOME_PWA_BACKUP_HMAC_KEY_FILE: /run/secrets/backup_hmac_key
+      HOME_PWA_BACKUP_RETENTION: "14"
+    volumes:
+      - family_pwa_data:/data:ro
+      - family_security_data:/security:ro
+      - family_delivery_data:/delivery:ro
+      - family_restore_activation:/activation:ro
+      - type: bind
+        source: "$directory"
+        target: /backups
+        bind: {create_host_path: false}
+    secrets:
+      - backup_hmac_key
+      - security_context_key
+      - home-mcp-delivery-key
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+secrets:
+  backup_hmac_key:
+    file: ../config/backup_hmac_key.bin
+"@
     $check=@'
 services:
   app:
@@ -52,7 +120,7 @@ services:
 '@
     [pscustomobject]@{
         Images=$images;Check=$check;Init=$init
-        BaseFiles=@((Join-Path $PSScriptRoot 'compose.yaml'),(Join-Path $PSScriptRoot 'compose.tasks.yaml'))
+        BaseFiles=@(Get-GoogleSharingBaseFiles $PSScriptRoot)
         SourceOverlay=(Join-Path $PSScriptRoot 'compose.source-reads.yaml')
         Qualification='Unexecuted data only; not a maintenance permit or a working lifecycle.'
     }
@@ -137,6 +205,29 @@ public static class HomeGoogleSharingHandleFacts {
         if($after.Length -ne $before.Length -or $after.LastWriteTimeUtc -ne $before.LastWriteTimeUtc -or $after.CreationTimeUtc -ne $before.CreationTimeUtc){throw 'Sharing file changed.'}
         return ,$bytes
     }finally{$stream.Dispose()}
+}
+
+function Protect-GoogleSharingExports {
+    param([string]$Exchange)
+    # Docker Desktop gives new files the private directory's inherited ACL.
+    # Only seal these two fresh, single-link files after checking their origin.
+    $null=Get-GoogleOperatorExchangePath $Exchange
+    $user=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    foreach($name in 'candidate-policy.json','candidate-managed.json'){
+        $path=Join-Path $Exchange $name
+        $item=Get-Item -LiteralPath $path -Force
+        if($item.LinkType -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Invalid export file.'}
+        $acl=Get-Acl -LiteralPath $path
+        if($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne $user -or $acl.Access.Count -ne 2){throw 'Unexpected export permissions.'}
+        $seen=@{}
+        foreach($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
+            $sid=$rule.IdentityReference.Value
+            if(-not $rule.IsInherited -or $rule.AccessControlType -ne 'Allow' -or $sid -cnotin @($user,'S-1-5-18') -or $rule.FileSystemRights -ne [Security.AccessControl.FileSystemRights]::FullControl){throw 'Export did not inherit the private directory permissions.'}
+            $seen[$sid]=$true
+        }
+        if($seen.Count -ne 2){throw 'Missing export permissions.'}
+        Set-GoogleSharingProtection -Path $path -ReadOnly
+    }
 }
 
 function Assert-GoogleSharingJson {
@@ -242,23 +333,62 @@ function Write-GoogleSharingEvidence {
     Set-GoogleSharingProtection -Path $Path -ReadOnly
 }
 
+function Get-GoogleSharingBackupProgram {
+    @'
+import os, shutil, subprocess, sys, tempfile
+from pathlib import Path
+# Writers have stopped. Preserve the complete SQLite directories, including
+# WAL/SHM. Only the old app image sees these copies, on disposable tmpfs.
+if sys.argv[1:] != ["backup"] or any(Path("/backups").iterdir()):
+    raise SystemExit(1)
+paths = {"HOME_PWA_DATABASE": "data/family-pwa.sqlite3",
+         "HOME_MCP_SECURITY_DATABASE": "security/security.sqlite3",
+         "HOME_MCP_SECURITY_DELIVERY_DATABASE": "delivery/delivery.sqlite3",
+         "HOME_PWA_ACTIVATION_MARKER": "activation/current.json"}
+with tempfile.TemporaryDirectory(dir="/tmp") as temp:
+    scratch = Path(temp) / "snapshot"
+    for directory in ("data","security","delivery","activation"):
+        shutil.copytree("/" + directory, scratch / directory, symlinks=True)
+    env = dict(os.environ, **{k: str(scratch / v) for k,v in paths.items()})
+    backup = subprocess.run([sys.executable,"-m","family_pwa.verified_start","backup"],
+                            env=env, capture_output=True, check=True)
+    recovery, = Path("/backups").glob("recovery-*")
+    # Use the same installed restore tool to validate the signature and all
+    # three files before allowing publication. Never restore into live roots.
+    target = Path(temp) / "verify"
+    for directory in ("data","security","delivery","activation"):
+        (target / directory).mkdir(parents=True)
+    env.update({k: str(target / v) for k,v in paths.items()})
+    subprocess.run([sys.executable,"-m","family_pwa.restore",str(recovery),
+                    env["HOME_PWA_DATABASE"],env["HOME_MCP_SECURITY_DATABASE"],
+                    env["HOME_MCP_SECURITY_DELIVERY_DATABASE"],"--reason",
+                    "verify calendar maintenance recovery"],env=env,capture_output=True,check=True)
+    if not (target / "activation/current.json").is_file():
+        raise SystemExit(1)
+sys.stdout.buffer.write(backup.stdout)
+'@
+}
+
 function Invoke-GoogleSharingCompose {
     param($Context,[ValidateSet('check','backup','init','recreate')][string]$Operation)
-    $arguments=@('--host','npipe:////./pipe/dockerDesktopLinuxEngine','compose','--project-name','home-family-pwa','--env-file',$Context.EnvFile,
-        '-f',(Join-Path $Context.Layout.Root 'compose.yaml'),'-f',(Join-Path $Context.Layout.Root 'compose.tasks.yaml'))
+    $arguments=@('--host','npipe:////./pipe/dockerDesktopLinuxEngine','compose','--progress','quiet','--project-name','home-family-pwa','--env-file',$Context.EnvFile)
+    foreach($file in Get-GoogleSharingBaseFiles $Context.Layout.Root){$arguments+=@('-f',$file)}
+    $bindings=@{SourceAppImage=$Context.AppImage;SourceIngressImage=$Context.IngressImage;TaskBoard=$Context.TaskBoard;TaskImage=$Context.Before.app.image}
     if($Operation -cin @('init','recreate')){$arguments+=@('-f',(Join-Path $Context.Layout.Root 'compose.source-reads.yaml'))}
     $arguments+=@('-f',(Join-Path $Context.Run 'images.yaml'))
     if($Operation -ceq 'check'){$arguments+=@('-f',(Join-Path $Context.Run 'check.yaml'))}
     if($Operation -ceq 'init'){$arguments+=@('-f',(Join-Path $Context.Run 'init.yaml'))}
     if($Operation -ceq 'recreate'){
         $arguments+=@('up','--detach','--no-deps','--no-build','--pull','never','--force-recreate','app','ingress-proxy','delivery-reconciler')
-        $reply=Invoke-GoogleOperatorDocker -Executable $Context.Docker -Arguments $arguments -SourceAppImage $Context.AppImage -SourceIngressImage $Context.IngressImage
+        $reply=Invoke-GoogleOperatorDocker -Executable $Context.Docker -Arguments $arguments @bindings
     }else{
         $service=if($Operation -ceq 'backup'){'backup'}else{'app'}
         $command=switch($Operation){check{'source-read-check'}backup{'backup'}init{'source-read-init'}}
-        $arguments+=@('run','--rm','--no-deps','--pull','never','-T','--interactive=false','--user','10001:10001','--entrypoint','python',$service,'-m','family_pwa.verified_start',$command)
-        if($Operation -ceq 'backup'){$reply=Invoke-GoogleOperatorDocker -Executable $Context.Docker -Arguments $arguments -Backup -SourceAppImage $Context.AppImage -SourceIngressImage $Context.IngressImage}
-        else{$expected=if($Operation -ceq 'check'){'source_stores_checked_NOT_ready'}else{'source_runtime_initialized_NOT_ready'};$reply=Invoke-GoogleOperatorDocker -Executable $Context.Docker -Arguments $arguments -Refresh -ExpectedStatus $expected -SourceAppImage $Context.AppImage -SourceIngressImage $Context.IngressImage}
+        $arguments+=@('run','--rm','--no-deps','--pull','never','-T','--interactive=false','--user','10001:10001','--entrypoint','python',$service)
+        if($Operation -ceq 'backup'){$arguments+=@('-B','-c',(Get-GoogleSharingBackupProgram),'backup')}
+        else{$arguments+=@('-m','family_pwa.verified_start',$command)}
+        if($Operation -ceq 'backup'){$reply=Invoke-GoogleOperatorDocker -Executable $Context.Docker -Arguments $arguments -Backup @bindings}
+        else{$expected=if($Operation -ceq 'check'){'source_stores_checked_NOT_ready'}else{'source_runtime_initialized_NOT_ready'};$reply=Invoke-GoogleOperatorDocker -Executable $Context.Docker -Arguments $arguments -Refresh -ExpectedStatus $expected @bindings}
     }
     if($reply.ExitCode -ne 0){throw 'Sharing maintenance operation did not finish; no automatic retry.'}
     $reply.Output
@@ -284,7 +414,7 @@ function Assert-GoogleSharingLiveGraph {
     $null=Assert-GoogleFamilyBindings -Roles $roles -Policy $Context.PolicyFile
     $requiredNetworks=@('home-family-pwa_app-private','home-family-pwa_app-egress')
     if(@($roles.app.networks).Count -ne 2 -or @($requiredNetworks|Where-Object {$_ -cnotin $roles.app.networks}).Count){throw 'Existing app graph is not the approved read-enabled egress graph.'}
-    $json=Get-GoogleDockerMetadata -Executable $Context.Docker -Arguments @('network','inspect','--format','{"internal":{{json .Internal}},"project":{{json (index .Labels "com.docker.compose.project")}},"network":{{json (index .Labels "com.docker.compose.network")}}','home-family-pwa_app-egress')
+    $json=Get-GoogleDockerMetadata -Executable $Context.Docker -Arguments @('network','inspect','--format','{"internal":{{json .Internal}},"project":{{json (index .Labels "com.docker.compose.project")}},"network":{{json (index .Labels "com.docker.compose.network")}}}','home-family-pwa_app-egress')
     $network=$json|ConvertFrom-Json -AsHashtable
     if($network.internal -isnot [bool] -or $network.internal -or $network.project -cne 'home-family-pwa' -or $network.network -cne 'app-egress'){throw 'Existing approved egress metadata is unavailable; no network will be widened.'}
     foreach($pair in @(@('home-google-operator-private','private'),@('home-google-operator-key','key'),@('home-source-reads','sources'))){
@@ -362,6 +492,7 @@ function Invoke-GoogleSharing {
     }
     $context=[pscustomobject]@{Docker=$docker;Layout=$layout;PolicyFile=$PolicyFile;EnvFile=$EnvFile;Run=$null;Before=$null;AppImage=$AppImage;IngressImage=$IngressImage}
     $before=Assert-GoogleSharingLiveGraph $context;$context.Before=$before
+    $context | Add-Member -NotePropertyName TaskBoard -NotePropertyValue (Get-GoogleSharingTaskBoard $docker $before.app.id)
     $run=Join-Path $WorkDirectory ('sharing-'+[guid]::NewGuid().ToString('N'));$context.Run=$run
     $null=New-Item -ItemType Directory -Path $run;Set-GoogleSharingProtection -Path $run -Directory
     foreach($name in @('evidence','exchange','backups')){$path=Join-Path $run $name;$null=New-Item -ItemType Directory -Path $path;Set-GoogleSharingProtection -Path $path -Directory}
@@ -383,8 +514,10 @@ function Invoke-GoogleSharing {
         $backup=Invoke-GoogleSharingCompose -Context $context -Operation backup
         if($backup -cnotmatch '^recovery-[0-9]{8}T[0-9]{12}Z$' -or -not [IO.File]::Exists((Join-Path $run ('backups/'+$backup+'/manifest.hmac')))){throw 'Signed backup evidence unavailable.'}
         $exchange=Join-Path $run 'exchange'
+        if(@(Get-ChildItem -LiteralPath $exchange -Force).Count){throw 'Expected an empty private exchange.'}
         $null=Invoke-GoogleOperator -Command apply-sharing -Image $OperatorImage -PolicyFile $PolicyFile -ManagedFile $ManagedFile -ExchangeDirectory $exchange -Execute
         $null=Assert-GoogleFamilyStopped -Executable $docker -PolicyFile $PolicyFile
+        Protect-GoogleSharingExports $exchange
         $newPolicy=Read-GoogleSharingFile (Join-Path $exchange 'candidate-policy.json');$newManaged=Read-GoogleSharingFile (Join-Path $exchange 'candidate-managed.json')
         $null=Publish-GoogleSharingPair -PolicyFile $PolicyFile -ManagedFile $fixedManaged -PolicyBytes $newPolicy -ManagedBytes $newManaged -ExpectedPolicyHash $policyHash -ExpectedManagedHash $managedHash
         $null=Assert-GoogleFamilyStopped -Executable $docker -PolicyFile $PolicyFile
@@ -403,6 +536,7 @@ function Invoke-GoogleSharing {
         }
         $source=@($after.app.mounts|Where-Object {$_.target -ceq '/source-read'})
         if($source.Count -ne 1 -or $source[0].rw -or $source[0].name -cne 'home-source-reads'){throw 'Source directory isolation mismatch.'}
+        if((Get-GoogleSharingTaskBoard $docker $after.app.id) -cne $context.TaskBoard){throw 'Task board binding changed.'}
         $final=Get-GoogleSharingMarker -Context $context -Id $after.app.id -Phase after
         if($final.Hash -cne $marker.Hash){throw 'Signed database generation changed unexpectedly.'}
         'sharing_services_healthy_sign_in_again_Google_unverified'
