@@ -8,7 +8,7 @@ from typing import Any, AsyncIterator, Literal
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.security import APIKeyCookie
 from pydantic import BaseModel, ConfigDict, Field
@@ -21,6 +21,7 @@ from .chat import (
     ToolExecutionFailed,
     ToolOutcomeAmbiguous,
 )
+from .calendar_chat import calendar_period, schedule_summary
 from .config import Settings
 from .database import Database
 from .mcp import McpError, StdioMcpClient
@@ -28,6 +29,21 @@ from .publication import apply_active_publication
 from .security import Actor, SecurityGateway, load_security_gateway, require_csrf_header
 from .tasks import TaskActions
 from .source_reads import SourceReads, SourceView, CalendarRead, DeviceSourceView, DeviceRead
+
+
+class HomeStaticFiles(StaticFiles):
+    """Revalidate the shell by serving its current contents even on old conditional requests."""
+
+    def file_response(self, full_path, stat_result, scope, status_code=200):
+        if Path(full_path).name not in {"index.html", "sw.js"}:
+            return super().file_response(full_path, stat_result, scope, status_code)
+        # Docker can give different equal-length builds identical mtimes. Starlette's
+        # default size/mtime ETag can then point to a previous release's JS bundle.
+        response = FileResponse(full_path, stat_result=stat_result, status_code=status_code,
+                                headers={"Cache-Control": "no-store"})
+        del response.headers["etag"]
+        del response.headers["last-modified"]
+        return response
 
 
 class ChatRequest(BaseModel):
@@ -117,6 +133,8 @@ def create_app(
     app.state.mcp = mcp
     app.state.model = model
     active_chats = 0
+    # Compatibility for open tabs. Retain only a range, never calendar contents.
+    calendar_ranges: dict[tuple[str, str], str] = {}
 
     @asynccontextmanager
     async def chat_slot():
@@ -297,8 +315,27 @@ def create_app(
         return {"messages": database.messages(conversation_id, actor.subject_id)}
 
     @app.post("/api/chat", response_model=ActionResponse, dependencies=[Depends(mutation_guard)])
-    async def chat(body: ChatRequest, actor: Actor = Depends(current_actor)) -> ActionResponse:
+    async def chat(body: ChatRequest, request: Request, response: Response,
+                   actor: Actor = Depends(current_actor)) -> ActionResponse:
         async with chat_slot():
+            require_chat_enabled()
+            conversation = body.conversation_id
+            if settings.google_reads == "read-only":
+                key = (actor.subject_id, conversation or "")
+                period = calendar_period(body.message, calendar_ranges.get(key))
+                if period is not None:
+                    if conversation is not None:
+                        database.require_conversation(conversation, actor.subject_id)
+                    message = await schedule_summary(SourceReads(settings, security, mcp),
+                                                     security_request(request), actor, period)
+                    if conversation is None:
+                        conversation = database.create_conversation(actor.subject_id, "Home")
+                    if len(calendar_ranges) >= 128:
+                        calendar_ranges.pop(next(iter(calendar_ranges)))
+                    calendar_ranges[actor.subject_id, conversation] = period
+                    response.headers["Cache-Control"] = "no-store"
+                    return ActionResponse(conversation_id=conversation, message=message)
+                calendar_ranges.pop(key, None)
             result = await chat_service().send(actor, body.conversation_id, body.message.strip())
         return ActionResponse(**result.__dict__)
 
@@ -418,6 +455,6 @@ def create_app(
 
     static_directory = settings.static_directory
     if static_directory and static_directory.is_dir():
-        app.mount("/", StaticFiles(directory=static_directory, html=True), name="pwa")
+        app.mount("/", HomeStaticFiles(directory=static_directory, html=True), name="pwa")
 
     return app

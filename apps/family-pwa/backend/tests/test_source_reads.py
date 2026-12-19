@@ -338,3 +338,78 @@ def test_unknown_auth_availability_is_not_misreported_as_invalid_session(tmp_pat
     assert response.status_code == 503 and 'set-cookie' not in response.headers
     assert response.json() == {'detail':'Application session could not be checked.'}
     assert len(peer.calls) == (1 if after_io else 0)
+
+
+@pytest.mark.parametrize("url", ["/", "/index.html", "/sw.js"])
+def test_shell_ignores_stale_same_size_validators(tmp_path, url):
+    import os
+    shell = tmp_path / "web"
+    shell.mkdir()
+    target = shell / ("index.html" if url == "/" else url[1:])
+    target.write_bytes(b"new-bundle")
+    os.utime(target, (0, 0))
+    app = create_app(replace(settings(tmp_path), static_directory=shell), security=gateway(), mcp=Peer())
+    with TestClient(app, base_url="https://synthetic.test") as client:
+        result = client.get(url, headers={"If-Modified-Since": "Thu, 01 Jan 1970 00:00:00 GMT",
+                                          "If-None-Match": '"c41f377f406eeed640d5d3d59ddf5f7d"'})
+        assert result.status_code == 200 and result.content == b"new-bundle"
+        assert result.headers["cache-control"] == "no-store"
+        assert "etag" not in result.headers and "last-modified" not in result.headers
+
+
+def test_stale_tab_summary_and_followup_stay_out_of_model_and_history(harness):
+    client, peer, _, _, _ = harness
+    def reply():
+        if peer.calls[-1][0].endswith("/view"):
+            peer.reply = view()
+        else:
+            peer.reply = {**calendar(), "window": {"start":"2026-01-05T00:00:00Z","end":"2026-01-12T00:00:00Z"},
+                          "items":[{"id":READ,"busy":True,"projection":"summary","title":"Synthetic practice",
+                                    "span":{"kind":"timed","start":"2026-01-07T12:00:00Z",
+                                            "end":"2026-01-07T13:00:00Z","event_timezone":"UTC"}}]}
+    peer.hook = reply
+    conversation = None
+    for text in ("What does next week look like?", "Calendar"):
+        result = client.post("/api/chat", headers={"X-Home-PWA-CSRF":"1"},
+                             json={"message":text,"conversation_id":conversation})
+        assert result.status_code == 200 and result.headers["cache-control"] == "no-store"
+        body = result.json()
+        assert "Synthetic practice" in body["message"] and "12:00 PM" in body["message"]
+        assert body["pending_action"] is None
+        assert conversation is None or conversation == body["conversation_id"]
+        conversation = body["conversation_id"]
+        assert peer.calls[-1][:2] == ("home/sources/google/read_summary",
+                                      {"source_id":SOURCE,"kind":"week","chosen_date":"2026-01-10"})
+        assert client.get(f"/api/conversations/{conversation}/messages").json()["messages"] == []
+    assert len(peer.calls) == 4
+
+
+def test_calendar_chat_cannot_bypass_session_or_csrf(harness):
+    client, peer, security, _, _ = harness
+    body = {"message":"What does next week look like?"}
+    assert client.post("/api/chat", json=body).status_code == 403
+    assert not peer.calls
+    headers = {"X-Home-PWA-CSRF":"1"}
+    assert client.post("/api/chat", headers=headers, json={**body,"conversation_id":READ}).status_code == 404
+    assert not peer.calls
+    peer.hook = lambda: setattr(security,"active",False)
+    assert client.post("/api/chat", headers=headers, json=body).status_code == 401
+    assert len(peer.calls) == 1
+
+
+def test_calendar_chat_rejects_details_for_summary_and_wrong_dates(harness):
+    client, peer, _, _, _ = harness
+    for extra in (False, True):
+        def reply():
+            if peer.calls[-1][0].endswith("/view"):
+                peer.reply = view()
+                return
+            peer.reply = calendar()
+            if extra:
+                peer.reply["items"] = [{"id":READ,"busy":True,"projection":"details","title":CHILD_MARKER,
+                                        "location":None,"description":None,
+                                        "span":{"kind":"date","start":"2026-01-03","end_exclusive":"2026-01-04"}}]
+        peer.hook = reply
+        result = client.post("/api/chat", headers={"X-Home-PWA-CSRF":"1"},
+                             json={"message":"today" if extra else "next week"})
+        assert result.status_code == 503 and CHILD_MARKER not in result.text

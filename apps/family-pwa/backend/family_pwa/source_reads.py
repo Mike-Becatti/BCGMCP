@@ -346,13 +346,15 @@ class SourceReads:
         return Response(content=prepared, media_type='application/json', headers={'Cache-Control':'no-store'})
 
     async def read(self, request, *, source_id: str | None = None, chosen_date: str | None = None,
-                   kind: str | None = None, ceiling: str | None = None) -> Response:
+                   kind: str | None = None, ceiling: str | None = None, expected_actor=None) -> Response:
         actor = _authenticate(self.gateway, request)
         if actor is _AUTH_UNAVAILABLE:
             raise HTTPException(503, "Application session could not be checked.", headers={"Cache-Control":"no-store"})
         identity = _identity(actor)
         if identity is None:
             raise HTTPException(401, "Application session is required.", headers={"Cache-Control":"no-store"})
+        if expected_actor is not None and _identity(expected_actor) != identity:
+            raise HTTPException(401, "Application session changed or expired.", headers={"Cache-Control":"no-store"})
         if self.settings.google_reads != "read-only":
             raise HTTPException(503, "Source reads are unavailable.", headers={"Cache-Control":"no-store"})
         arguments = {} if source_id is None else {"source_id": source_id}
