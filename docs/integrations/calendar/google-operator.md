@@ -1,3 +1,5 @@
+> For the current five-person setup, use [Connect the family Google calendar](family-google.md). The earlier setup notes below describe development stages.
+
 # One private Google Calendar operator program
 
 This program composes the reviewed real SDK Flow, fixed Google setup HTTP

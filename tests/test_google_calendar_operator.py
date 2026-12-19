@@ -435,17 +435,30 @@ class OperatorSetupTests(unittest.TestCase):
 
     def test_real_cli_initialize_and_prepare_prompts_only_human_choices(self):
         import io
+        for key in (30, 40, 50):
+            member=settings_fixture.member(UUID(int=key))
+            self.payload['members'].append(dict(self.payload['members'][0],
+                principal_id=str(member.principal_id),membership_id=str(member.membership_id),
+                login=member.login,tailscale_login=member.tailscale_login,tailscale_subject=member.tailscale_subject))
+        self.fs.nodes[op.POLICY_INPUT].data=json.dumps(self.payload).encode()
         out=io.StringIO()
         with patch('builtins.input',return_value='1'),patch('sys.stdout',out):
             self.assertEqual(op.main(['initialize']),0)
         self.assertIn('storage_initialized_connection_not_verified',out.getvalue())
         self.seed_connection();out=io.StringIO()
-        with patch('builtins.input',return_value=''),patch('sys.stdout',out):
+        with patch('builtins.input',side_effect=['1,3','PREPARE']),patch('sys.stdout',out):
             self.assertEqual(op.main(['prepare-sharing']),0)
+        self.assertEqual(out.getvalue().count('Parent | '),2)
+        self.assertEqual(out.getvalue().count('Kid | '),3)
         self.assertIn('sharing_prepared_NOT_applied',out.getvalue())
         self.assertNotIn('public-refresh-fixture',out.getvalue())
         self.assertNotIn('public-access-fixture',out.getvalue())
-        self.assertTrue(all(r['normal']=='hidden' for r in op._decode_sharing_review(self.fs.nodes[op.REVIEW].data)['rows']))
+        reviewed=op._decode_sharing_review(self.fs.nodes[op.REVIEW].data)['rows']
+        self.assertEqual(len(reviewed),5)
+        parents={self.payload['members'][i]['principal_id'] for i in (0,2)}
+        for row in reviewed:
+            expected=('details','details') if row['member_id'] in parents else ('titles','hidden')
+            self.assertEqual((row['normal'],row['private']),expected)
 
 
 class OperatorApplyTests(unittest.TestCase):

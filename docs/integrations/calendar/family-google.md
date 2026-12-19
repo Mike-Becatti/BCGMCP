@@ -1,0 +1,47 @@
+# Connect the family Google calendar
+
+This first release reads one Google calendar for five existing Home members. It leaves Google in charge of editing. You can keep using the existing app during setup. The setup script does not publish changes or restart Home.
+
+## Who can see events
+
+| Home group | Ordinary events | AW, Private or Confidential |
+|---|---|---|
+| Parent (two selected accounts) | Full details available | Full details available |
+| Kid (the other three accounts) | Times and titles | Nothing, including no busy indicator |
+
+Select the two Parents by their actual logins. The review uses their permanent Home account IDs. A person's age, name or administrative role does not grant access to private events. This choice only controls this calendar. It grants no budget access. Any future YNAB connection must be a separate, optional, per-person authorization.
+
+The server treats AW as a standalone word in the event title, including “aw” and “AW appointment”. “Away game” stays visible. The same restriction applies to untitled entries, private and confidential events, and recurring instances whose parent series is protected or cannot be classified. For new private events, choose **Private** in Google Calendar. For a whole series, change the series. An individual private occurrence stays private even if its series is shared. A failed Google read should be treated as unavailable.
+
+**Check direct access before rollout.** Home can only control results from Home. Check Google sharing, shared account logins, subscriptions, invitations and copies. [Google may still show private entries as busy](https://support.google.com/calendar/answer/34580). Do not give the Kids direct access to this mixed calendar if they must see no trace of protected events. If direct sharing must remain, keep sensitive events on a separate calendar shared only between Parents. Previously disclosed data cannot be recalled.
+
+## First connection
+
+1. Sign into Google Cloud with the Google account that owns the shared calendar. Use a dedicated project. Enable the [Calendar API](https://console.cloud.google.com/apis/library/calendar-json.googleapis.com) and configure [Google Auth Platform](https://support.google.com/cloud/answer/15544987). For an external project in Testing, add the owning account as a test user. [Testing grants may expire after seven days](https://support.google.com/cloud/answer/15549945). Confirm a durable audience choice before relying on automatic refresh.
+2. Open [Clients](https://console.cloud.google.com/auth/clients), choose Create client, and select **Desktop app**. Download the JSON to a private local folder on a fixed drive. Keep this dedicated Google client, its contents, the authorization URL and any codes out of chat and source control. [Google Desktop client instructions](https://developers.google.com/workspace/calendar/api/quickstart/python).
+3. In a private Windows PowerShell 7 console with Docker Desktop running, run the following from the calendar worktree. Use no transcription, recording or redirection. Omit `-RunSetup` for a metadata-only preview.
+
+```powershell
+& .\apps\family-pwa\deploy\Connect-FamilyCalendar.ps1 -RunSetup
+```
+
+4. Enter the local JSON path at the prompt. If prompted to restrict its permissions, check the path carefully before typing PROTECT. Only use the newly downloaded desktop client. Choose the responsible Home account. Initialization provisions three local Docker volumes. The script uses the Home production policy as read-only input.
+5. Follow the private consent URL on this computer. Allow only sign-in, read-only event access and read-only calendar list access. Pick **one** shared family calendar that the account can read including private details. Choose the two Parent numbers from the list. Verify both names and logins in the proposed Parent/Kid grouping. Type PREPARE to save the private review. This does not apply it.
+6. Stop when you see `sharing_prepared_NOT_applied`. Report only that status or a sanitized error. If interrupted, verify the last successful state before any retry. Use `-StartAt Connect` only after confirmed initialization with no connection. Use `-StartAt Review` only after confirmed connection while access is current. No automatic retries.
+
+## Release checklist
+
+- Keep the existing private app running until the maintenance window. Review the proposed permissions and direct Google sharing first. Never put operator key or refresh-token volumes into the family app.
+- Use the deployment directory containing the actual Compose files and mounted policy. The connection helper discovers the running policy. The maintenance script enforces a fixed path relative to the deployment directory. Do not copy secrets or create a substitute policy to fit a worktree. Promote the tested release scripts to the real deployment directory under change control.
+- Resolve Windows ownership and ACLs for the config directory, deployment environment file and maintenance directory. Preserve recovery access. Recheck bindings and all current databases including schema histories 8 (security), 3 (app), 1 (delivery). Rehearse backup verification and restoration with the full existing release before approval. Check for in-flight requests before and after stopping writers.
+- Use the reviewed signed backup and activation workflow. Confirm token freshness before applying. Set up monitored refresh separately with the private operator after Google consent. The connection helper creates no schedule. Plan for session revocation and manual recovery on partial publication. Do not simply point an older image at changed policy or data.
+- Verify real device sign-in, ordinary and protected instances for both groups, loss of access, a token refresh, app restart, and existing task workflows. Test the Day and Week API results directly. Do not share protected screenshots or export the calendar to an agent.
+
+## Local image evidence
+
+App and operator runtime code was packaged from commit `4334c344b8775d3ee93143ced7d567dd5502be9c`. The helper checks both local image digests and their source revision. Both images reuse earlier pinned local layers and replace the Python Home package. The app package, backend and built frontend were compared with the worktree, allowing for text line endings.
+
+- App and ingress candidate `home-family-calendar-candidate@sha256:cdf69df4c3ab9a34879144d1fa9c02638083c4d8373ede8f5df146a7aefbb688`
+- Private operator candidate `home-google-operator@sha256:87289081fce755bb4fcd2ec75f115f4dfd6ce51b2b5460b1f80a55f309729018`
+
+Treat the older connection guides and candidate images as historical references. This release uses one calendar and a two-group review.

@@ -1,3 +1,5 @@
+> For the current five-person setup, use [Connect the family Google calendar](family-google.md). The earlier setup notes below describe development stages.
+
 # Windows Docker operator package
 
 **Default is PREVIEW: no Docker action.** Actual local execution requires

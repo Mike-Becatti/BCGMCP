@@ -1,3 +1,5 @@
+> For the current five-person setup, use [Connect the family Google calendar](family-google.md). The earlier setup notes below describe development stages.
+
 # Google account connection contract: first inert slice
 
 Status: backend metadata and validators only. No working Google connection flow,
