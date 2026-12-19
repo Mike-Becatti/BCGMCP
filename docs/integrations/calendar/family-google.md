@@ -59,7 +59,7 @@ Check the last result with `Get-ScheduledTaskInfo -TaskName 'BCG Home Calendar R
 
 ## Schedule questions in Home Chat
 
-Use “What do I have tomorrow?”, “What's on my calendar today?” or “Show my schedule next week”. The app recognizes simple standalone date questions before calling the chat model. It requests titles and times using the signed-in Calendar API and the calendar's own date. Answers are temporary and clear when switching tabs, sending the next message or ending the session. Model chat does not receive those answers. A calendar read failure must never be described as an empty day.
+Use “What do I have tomorrow?”, “What's on my calendar today?” or “Show my schedule next week”. The app recognizes simple standalone date questions before calling the chat model. “What does next week look like?” uses the calendar week. “Calendar” reuses the range from the immediately preceding user question, defaulting to today when there is no single range. Explicit task and routine questions stay in general Chat. It requests titles and times using the signed-in Calendar API and the calendar's own date. Answers are temporary and clear when switching tabs, sending the next message or ending the session. Model chat does not receive those answers. A calendar read failure must never be described as an empty day.
 
 ## Renewal recovery
 
@@ -73,7 +73,7 @@ The Windows task also retains fixed operator failure codes in the pending marker
 
 ## Local image evidence
 
-The Chat update uses the original app runtime with only index.html and the new static bundle changed. Its source revision is `89797b6988e292a596994aac452fddd91fcf99aa`. The current app is `home-family-calendar-candidate@sha256:3cdde5a49367d3e553df589d4c571477d6f710af0b7838eec24f2f8dea57781c`. Ingress and reconciliation remain on the original app image. The updated renewal operator is `home-google-operator@sha256:5b0b33d1e29a2f7319a5115d9807ac4aecf1a5f7ad9bafece034999214790624` from `6ff0692ba09a2d7a3152950927d6361974a3e2b4`. Preserve the deployment override for the app on future Compose runs. The first-connection script and original images below describe the initial activation only.
+The initial Chat shortcut came from `89797b6988e292a596994aac452fddd91fcf99aa`. The follow-up release adds calendar date routing and corrects model instructions. Its source revision is `a6baecb1cecbbeec2e1f1e47912250a1337364a6`. The current app is `home-family-calendar-candidate@sha256:4c9e503379b7bdd9c34d6e80ddb3671f5727bbaa094fff21ddd73393ba946855`. Ingress and reconciliation remain on the original app image. The updated renewal operator is `home-google-operator@sha256:5b0b33d1e29a2f7319a5115d9807ac4aecf1a5f7ad9bafece034999214790624` from `6ff0692ba09a2d7a3152950927d6361974a3e2b4`. Preserve the deployment override for the app on future Compose runs. The first-connection script and original images below describe the initial activation only.
 
 
 The private operator uses commit `061a73d0025d797896430d59a6f689ab296bbd6d`. The app was packaged from commit `4334c344b8775d3ee93143ced7d567dd5502be9c`. The helper checks both local image digests and their source revision. Both images reuse earlier pinned local layers and replace the Python Home package. The app package, backend and built frontend were compared with the worktree, allowing for text line endings.
