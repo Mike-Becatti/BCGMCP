@@ -1,6 +1,7 @@
 """Fresh protected-file ReadSpec lookup; no defaults, secrets, grants or activation."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import json
@@ -119,6 +120,113 @@ def _document(raw: bytes) -> tuple[int, dict]:
         raise SourceRegistryError('source_registry.invalid_document') from None
 
 
+def _spec_payload(spec: ReadSpec) -> dict:
+    """Explicit existing wire schema; no generic object serialization."""
+    b, a, t, i = spec.binding, spec.binding.account, spec.transport, spec.interpretation
+    ref, r = a.credential, b.resource
+    return {
+        'binding': {
+            'source_id': str(b.source_id), 'binding_version': b.binding_version,
+            'account': {'account_id': str(a.account_id), 'household_id': str(a.household_id),
+                'connector_audience': a.connector_audience, 'provider_kind': a.provider_kind.value,
+                'account_version': a.account_version, 'provider_account_key': a.provider_account_key,
+                'active': a.active, 'credential': {'provider': ref.provider, 'opaque_id': ref.opaque_id,
+                    'version': ref.version,
+                    'owner_principal_id': str(ref.owner_principal_id) if ref.owner_principal_id is not None else None,
+                    'service_account_id': str(ref.service_account_id) if ref.service_account_id is not None else None}},
+            'resource': {'household_id': str(r.household_id), 'resource_type': r.resource_type,
+                'resource_id': r.resource_id,
+                'owner_principal_id': str(r.owner_principal_id) if r.owner_principal_id is not None else None,
+                'sensitivity': r.sensitivity, 'collection_id': r.collection_id,
+                'sharing_scope': r.sharing_scope.value, 'target_kind': r.target_kind.value},
+            'provider_source_key': b.provider_source_key, 'endpoint_policy_id': b.endpoint_policy_id,
+            'endpoint_policy_version': b.endpoint_policy_version,
+            'transport_fingerprint': b.transport_fingerprint,
+            'interpretation_fingerprint': b.interpretation_fingerprint, 'active': b.active},
+        'transport': {'profile': t.profile, 'endpoints': list(t.endpoints), 'methods': list(t.methods)},
+        'interpretation': {'provider': i.provider.value, 'label': i.label,
+            'parser_profile': i.parser_profile, 'query_profile': i.query_profile,
+            'calendar_timezone': i.calendar_timezone, 'week_start': i.week_start,
+            'limits': {name: getattr(i.limits, name) for name in ReadLimits.__dataclass_fields__},
+            'devices': [{'label': d.label, 'binding': {
+                'id': str(d.binding.id), 'household_id': str(d.binding.household_id),
+                'instance_id': str(d.binding.instance_id), 'status': d.binding.status.value,
+                'operations': list(d.binding.operations), 'identity': {
+                    'registry_id': d.binding.identity.registry_id, 'entity_id': d.binding.identity.entity_id,
+                    'platform': d.binding.identity.platform, 'unique_id': d.binding.identity.unique_id,
+                    'device_id': d.binding.identity.device_id}}} for d in i.devices]},
+        'binding_fingerprint': spec.fingerprint}
+
+
+def _validate_producer_document(generation: int, specs: tuple[ReadSpec, ...]) -> None:
+    try:
+        if (type(generation) is not int or not 1 <= generation < 2**63
+                or type(specs) is not tuple or len(specs) > MAX_SPECS
+                or any(type(s) is not ReadSpec for s in specs)):
+            raise ValueError
+        # Reuse the exact existing typed parser, including full fingerprint checks.
+        # Equality prevents serialization from quietly repairing a malformed object.
+        if any(_spec(_spec_payload(s)) != s for s in specs):
+            raise ValueError
+        SourceBindingSnapshot(s.binding for s in specs)
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        raise SourceRegistryError('source_registry.invalid_document') from None
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class ReadSpecDocument:
+    """Complete producer metadata, including inactive/foreign specs; no grant."""
+    generation: int
+    specs: tuple[ReadSpec, ...]
+
+    def __post_init__(self) -> None:
+        _validate_producer_document(self.generation, self.specs)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class ReadSpecDocumentSnapshot:
+    """One protected read's document and raw-byte digest; not external CAS."""
+    document: ReadSpecDocument
+    raw_sha256: str
+
+    def __post_init__(self) -> None:
+        if (type(self.document) is not ReadSpecDocument or type(self.raw_sha256) is not str
+                or len(self.raw_sha256) != 64
+                or any(c not in '0123456789abcdef' for c in self.raw_sha256)):
+            raise SourceRegistryError('source_registry.invalid_document')
+
+
+def decode_read_spec_document(raw: bytes) -> ReadSpecDocument:
+    """Pure closed decoder using the unchanged current-registry parser."""
+    generation, specs = _document(raw)
+    return ReadSpecDocument(generation, tuple(specs.values()))
+
+
+def encode_read_spec_document(document: ReadSpecDocument) -> bytes:
+    """Pure deterministic UTF-8 existing schema, including exactly one final LF."""
+    try:
+        if type(document) is not ReadSpecDocument:
+            raise ValueError
+        _validate_producer_document(document.generation, document.specs)
+        payload = {'schema_version': 1, 'generation': document.generation,
+            'specs': [_spec_payload(s) for s in sorted(document.specs, key=lambda s: str(s.binding.source_id))]}
+        chunks, count = [], 1  # Reserve the mandatory terminal LF before encoding.
+        encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False,
+                                   sort_keys=True, separators=(',', ':'))
+        for chunk in encoder.iterencode(payload):
+            encoded = chunk.encode('utf-8')
+            count += len(encoded)
+            if count > MAX_DOCUMENT_BYTES:
+                raise ValueError
+            chunks.append(encoded)
+        raw = b''.join(chunks) + b'\n'
+        # The same strict parser remains the acceptance oracle for produced bytes.
+        _document(raw)
+        return raw
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        raise SourceRegistryError('source_registry.invalid_document') from None
+
+
 def _stamp(value: os.stat_result) -> tuple:
     return tuple(getattr(value, k) for k in ('st_dev', 'st_ino', 'st_mode', 'st_uid', 'st_gid',
         'st_nlink', 'st_size', 'st_mtime_ns', 'st_ctime_ns'))
@@ -218,13 +326,30 @@ class ProtectedReadSpecRegistry:
         return 'ProtectedReadSpecRegistry(<protected>)'
 
     def _read_current_locked(self) -> dict:
+        snapshot = self._snapshot_current_locked()
+        return {(s.binding.account.household_id, s.binding.account.connector_audience,
+                 s.binding.source_id): s for s in snapshot.document.specs}
+
+    def _snapshot_current_locked(self) -> ReadSpecDocumentSnapshot:
         raw = _read_linux_file(self._path)
-        generation, specs = _document(raw)
+        document = decode_read_spec_document(raw)
+        generation = document.generation
         digest = hashlib.sha256(raw).digest()
         if generation < self._generation or generation == self._generation and digest != self._digest:
             raise SourceRegistryError('source_registry.generation_changed')
         self._generation, self._digest = generation, digest
-        return specs
+        return ReadSpecDocumentSnapshot(document, digest.hex())
+
+    def snapshot_document_current(self, *, now: datetime) -> ReadSpecDocumentSnapshot:
+        """Trusted producer's complete current document; never a family listing."""
+        try:
+            if type(now) is not datetime:
+                raise ValueError
+            require_aware(now, 'now')
+        except (ValueError, TypeError):
+            raise SourceRegistryError('source_registry.invalid_lookup') from None
+        with self._lock:
+            return self._snapshot_current_locked()
 
     def enumerate_specs_current(self, household_id: UUID, connector_audience: str,
                                 *, now: datetime) -> tuple[ReadSpec, ...]:

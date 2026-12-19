@@ -1,0 +1,114 @@
+name: home-google-operator
+
+x-operator: &operator
+  image: "${GOOGLE_OPERATOR_IMAGE:?set the independently reviewed immutable operator image}"
+  pull_policy: never
+  user: "0:10001"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  network_mode: bridge
+  pids_limit: 32
+  mem_limit: 256m
+  restart: "no"
+  logging:
+    driver: none
+  healthcheck:
+    disable: true
+  tmpfs: ["/tmp:size=16m,mode=0700,uid=0,gid=10001"]
+  volumes:
+    - operator_private:/operator-private
+    - operator_key:/operator-key:ro
+    - source_reads:/source-read
+  profiles: [operator]
+
+services:
+  operator-initialize:
+    <<: *operator
+    network_mode: none
+    stdin_open: true
+    tty: true
+    command: [initialize]
+    volumes:
+      - operator_private:/operator-private
+      - operator_key:/operator-key
+      - source_reads:/source-read
+      - type: bind
+        source: "${GOOGLE_POLICY_INPUT:-C:/unconfigured/security-config.json}"
+        target: /operator-input/security-config.json
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${GOOGLE_DESKTOP_CLIENT_INPUT:-C:/unconfigured/desktop-client.json}"
+        target: /operator-input/desktop-client.json
+        read_only: true
+        bind: {create_host_path: false}
+  operator-connect:
+    <<: *operator
+    stdin_open: true
+    tty: true
+    command: [connect]
+    ports: ["127.0.0.1:8765:8765"]
+  operator-reconnect:
+    <<: *operator
+    stdin_open: true
+    tty: true
+    command: [reconnect]
+    ports: ["127.0.0.1:8765:8765"]
+    # Proposed Core R4 command: exact frozen adoption/review required before use.
+  operator-refresh:
+    <<: *operator
+    stdin_open: false
+    tty: false
+    command: [refresh]
+    # Deliberately no published port or listener for refresh.
+  operator-prepare-sharing:
+    <<: *operator
+    network_mode: none
+    stdin_open: true
+    tty: true
+    command: [prepare-sharing]
+    volumes:
+      - operator_private:/operator-private
+      - operator_key:/operator-key:ro
+      - source_reads:/source-read:ro
+      - type: bind
+        source: "${GOOGLE_POLICY_INPUT:-C:/unconfigured/security-config.json}"
+        target: /operator-input/security-config.json
+        read_only: true
+        bind: {create_host_path: false}
+    # First-setup shape only. Existing CURRENT managed manifest must also be
+    # supplied; use the validating launcher -ManagedFile for that case.
+  operator-apply-sharing:
+    <<: *operator
+    network_mode: none
+    stdin_open: false
+    tty: false
+    command: [apply-sharing]
+    volumes:
+      - operator_private:/operator-private
+      - operator_key:/operator-key:ro
+      - source_reads:/source-read
+      - type: bind
+        source: "${GOOGLE_POLICY_INPUT:-C:/unconfigured/security-config.json}"
+        target: /operator-input/security-config.json
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${GOOGLE_PRIVATE_EXCHANGE:-C:/unconfigured/private-exchange}"
+        target: /operator-exchange
+        bind: {create_host_path: false}
+    # Unsupported direct execution: cannot establish stopped writers or Windows
+    # ACLs. Use ONLY the validating Windows launcher, including current managed
+    # manifest when one exists. Template shape is first setup/no-managed only.
+
+volumes:
+  operator_private:
+    external: true
+    name: home-google-operator-private
+  operator_key:
+    external: true
+    name: home-google-operator-key
+  source_reads:
+    external: true
+    name: home-source-reads

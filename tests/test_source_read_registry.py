@@ -1,10 +1,11 @@
 """Synthetic documents/IO only. Linux protections are metadata-model tests here."""
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
-from dataclasses import asdict, replace
+from dataclasses import FrozenInstanceError, asdict, replace
 from datetime import datetime, timezone
 from enum import Enum
 import json
+import hashlib
 from pathlib import Path
 import stat
 from tempfile import TemporaryDirectory
@@ -16,6 +17,8 @@ from uuid import UUID
 from home_mcp_server.source_read_registry import (
     MAX_DOCUMENT_BYTES, ProtectedReadSpecRegistry, SourceRegistryError, _read_linux_file,
     _runtime_permits,
+    ReadSpecDocument, ReadSpecDocumentSnapshot, decode_read_spec_document,
+    encode_read_spec_document,
 )
 from home_mcp_server.security.source_bindings import SourceProvider
 from .test_source_read_bindings import fixture
@@ -350,6 +353,152 @@ class RegistryEnumerationTests(unittest.TestCase):
             self.assertEqual(len(registry.enumerate_specs_current(UUID(int=2),'calendar',now=NOW)),64)
         with patch(TARGET+'_read_linux_file',return_value=wire({'schema_version':1,'generation':2,'specs':[entry(s) for s in specs]+[entry(specs[0])]})):
             with self.assertRaises(SourceRegistryError):registry.enumerate_specs_current(UUID(int=2),'calendar',now=NOW)
+
+
+class ProducerDocumentTests(unittest.TestCase):
+    def test_complete_roundtrip_all_providers_inactive_foreign_and_shared_account(self):
+        google = RegistryEnumerationTests.active_spec(10)
+        google = replace(google, binding=replace(google.binding,
+            resource=replace(google.binding.resource, owner_principal_id=UUID(int=987))))
+        cloud = RegistryEnumerationTests.active_spec(20, SourceProvider.ICLOUD)
+        ha = fixture(SourceProvider.HOME_ASSISTANT)
+        disabled = RegistryEnumerationTests.active_spec(30)
+        disabled = replace(disabled, binding=replace(disabled.binding, active=False,
+            account=replace(disabled.binding.account, active=False)))
+        foreign = RegistryEnumerationTests.active_spec(50, household=UUID(int=99))
+        shared = replace(google, binding=replace(google.binding, source_id=UUID(int=11),
+            provider_source_key='another-opaque-calendar', resource=replace(google.binding.resource,
+                resource_id=str(UUID(int=11)), collection_id=str(UUID(int=11)))))
+        specs = (foreign, disabled, cloud, shared, ha, google)
+        doc = decode_read_spec_document(wire({'schema_version':1,'generation':8,
+                                             'specs':[entry(s) for s in specs]}))
+        self.assertEqual(doc.specs, specs)
+        encoded = encode_read_spec_document(doc)
+        decoded = decode_read_spec_document(encoded)
+        self.assertEqual(decoded.generation, 8)
+        self.assertEqual(decoded.specs, tuple(sorted(specs, key=lambda s: str(s.binding.source_id))))
+        self.assertIs(decoded.specs[0].binding.account.provider_kind, SourceProvider.HOME_ASSISTANT)
+        self.assertIn(disabled, decoded.specs)
+        self.assertIn(foreign, decoded.specs)
+        self.assertEqual(shared.binding.account, google.binding.account)
+        self.assertNotEqual(google.binding.resource.owner_principal_id,
+                            google.binding.account.credential.owner_principal_id)
+        # The accepted schema embeds accounts only: a source-less account row
+        # was never accepted, and must not be silently discarded by the codec.
+        extra = {'schema_version':1,'generation':1,'specs':[], 'accounts':[]}
+        with self.assertRaises(SourceRegistryError):
+            decode_read_spec_document(wire(extra))
+
+    def test_zero_active_sources_preserved_and_models_are_exact_immutable_redacted(self):
+        spec = fixture()
+        doc = ReadSpecDocument(1, (spec,))
+        self.assertEqual(decode_read_spec_document(encode_read_spec_document(doc)), doc)
+        self.assertFalse(doc.specs[0].binding.account.active)
+        self.assertFalse(doc.specs[0].binding.active)
+        snapshot = ReadSpecDocumentSnapshot(doc, 'a'*64)
+        for obj, field in ((doc,'generation'), (snapshot,'raw_sha256')):
+            with self.assertRaises((FrozenInstanceError, AttributeError)):
+                setattr(obj, field, 'changed')
+        self.assertNotIn('upstream-private-source', repr(doc))
+        self.assertNotIn('aaaa', repr(snapshot))
+        for generation, specs in ((True,()),(0,()),(2**63,()),(1,[spec]),(1,('wrong',))):
+            with self.subTest(generation=generation), self.assertRaises(SourceRegistryError):
+                ReadSpecDocument(generation, specs)
+        for value in (None, {'generation':1,'specs':[]}):
+            with self.assertRaises(SourceRegistryError): encode_read_spec_document(value)
+        for digest in ('A'*64,'a'*63,1):
+            with self.assertRaises(SourceRegistryError): ReadSpecDocumentSnapshot(doc, digest)
+
+    def test_encoder_deterministic_lf_unicode_and_exact_output_cap(self):
+        spec = fixture()
+        interpretation = replace(spec.interpretation, label='Café source')
+        spec = replace(spec, interpretation=interpretation,
+                       binding=replace(spec.binding, interpretation_fingerprint=interpretation.fingerprint))
+        doc = ReadSpecDocument(2, (spec,))
+        raw = encode_read_spec_document(doc)
+        self.assertIn('Café'.encode(), raw)
+        self.assertTrue(raw.endswith(b'\n'))
+        self.assertNotIn(b'\r', raw)
+        self.assertEqual(raw.count(b'\n'), 1)
+        self.assertEqual(encode_read_spec_document(decode_read_spec_document(raw)), raw)
+        with patch(TARGET+'MAX_DOCUMENT_BYTES', len(raw)):
+            self.assertEqual(encode_read_spec_document(doc), raw)
+        with patch(TARGET+'MAX_DOCUMENT_BYTES', len(raw)-1), self.assertRaises(SourceRegistryError):
+            encode_read_spec_document(doc)
+
+    def test_public_decoder_reuses_closed_acceptance_and_never_repairs_fingerprints(self):
+        original = wire(document())
+        bad = [original.replace(b'"generation":1',b'"generation":true'),
+               original.replace(b'"generation":1',b'"generation":1.0'),
+               original.replace(b'"generation":1',b'"generation":NaN'),
+               original.replace(b'"generation":1',b'"generation":1e999'),
+               original.replace(b'"generation":1',b'"generation":1,"generation":1'),
+               original.replace(b'"label":',b'"label":"duplicate","label":'),
+               b'\xff', b'[]', original+b'x', original+b' '*(MAX_DOCUMENT_BYTES+1)]
+        changed = document(); changed['specs'][0]['binding_fingerprint'] = '0'*64
+        bad.append(wire(changed))
+        changed = document(); changed['specs'][0]['binding']['account']['credential']['value'] = 'not-allowed'
+        bad.append(wire(changed))
+        for raw in bad:
+            with self.subTest(size=len(raw)), self.assertRaises(SourceRegistryError):
+                decode_read_spec_document(raw)
+
+    def test_existing_global_account_consistency_includes_inactive_copies(self):
+        first = fixture()
+        second = replace(first, binding=replace(first.binding, source_id=UUID(int=12),
+            provider_source_key='other', account=replace(first.binding.account, account_version=2),
+            resource=replace(first.binding.resource, resource_id=str(UUID(int=12)), collection_id=str(UUID(int=12)))))
+        raw = wire({'schema_version':1,'generation':1,'specs':[entry(first),entry(second)]})
+        with self.assertRaises(SourceRegistryError): decode_read_spec_document(raw)
+        with self.assertRaises(SourceRegistryError): ReadSpecDocument(1,(first,second))
+        with patch(TARGET+'_read_linux_file',return_value=raw), self.assertRaises(SourceRegistryError):
+            lookup(ProtectedReadSpecRegistry('/secure/spec.json'))
+
+    def test_max64_complete_and65_rejected_without_truncation(self):
+        specs = tuple(RegistryEnumerationTests.active_spec(100+n) for n in range(64))
+        self.assertEqual(len(decode_read_spec_document(encode_read_spec_document(ReadSpecDocument(1,specs))).specs),64)
+        with self.assertRaises(SourceRegistryError): ReadSpecDocument(1,specs+(specs[0],))
+        padded = wire({'schema_version':1,'generation':1,'specs':[]})
+        padded += b' '*(MAX_DOCUMENT_BYTES-len(padded))
+        self.assertEqual(decode_read_spec_document(padded), ReadSpecDocument(1,()))
+        with self.assertRaises(SourceRegistryError): decode_read_spec_document(padded+b' ')
+
+    def test_snapshot_one_read_actual_raw_hash_not_reencoded_hash_and_no_authority(self):
+        raw = json.dumps(document(), indent=2).encode()
+        registry = ProtectedReadSpecRegistry('/secure/spec.json')
+        with patch(TARGET+'_read_linux_file',return_value=raw) as reader:
+            snapshot = registry.snapshot_document_current(now=NOW)
+        reader.assert_called_once_with('/secure/spec.json')
+        self.assertEqual(snapshot.raw_sha256, hashlib.sha256(raw).hexdigest())
+        self.assertNotEqual(snapshot.raw_sha256, hashlib.sha256(encode_read_spec_document(snapshot.document)).hexdigest())
+        self.assertEqual(snapshot.document.specs[0].binding.source_id, UUID(int=4))
+
+    def test_snapshot_mixed_lookup_highwater_replacement_removal_and_no_fallback(self):
+        registry = ProtectedReadSpecRegistry('/secure/spec.json')
+        first = wire(document(2)); empty = wire({'schema_version':1,'generation':3,'specs':[]})
+        with patch(TARGET+'_read_linux_file',side_effect=[first,wire(document(1)),first+b' ',empty,b'bad',FileNotFoundError()]):
+            snapshot = registry.snapshot_document_current(now=NOW)
+            self.assertEqual(snapshot.document.generation,2)
+            with self.assertRaisesRegex(SourceRegistryError,'generation_changed'): lookup(registry)
+            with self.assertRaisesRegex(SourceRegistryError,'generation_changed'):
+                registry.snapshot_document_current(now=NOW)
+            self.assertEqual(registry.snapshot_document_current(now=NOW).document.specs,())
+            with self.assertRaises(SourceRegistryError): registry.snapshot_document_current(now=NOW)
+            with self.assertRaises(FileNotFoundError): registry.snapshot_document_current(now=NOW)
+        with patch(TARGET+'_read_linux_file',return_value=first):
+            with self.assertRaisesRegex(SourceRegistryError,'generation_changed'): lookup(registry)
+
+    def test_snapshot_invalid_clock_and_platform_before_content_constructor_zero_io(self):
+        with patch(TARGET+'_read_linux_file') as reader:
+            registry = ProtectedReadSpecRegistry('/secure/spec.json')
+            reader.assert_not_called()
+            for now in (None,NOW.replace(tzinfo=None),'not-a-clock'):
+                with self.assertRaises(SourceRegistryError): registry.snapshot_document_current(now=now)
+            reader.assert_not_called()
+        with patch(TARGET+'sys.platform','win32'), patch(TARGET+'os.open') as opener:
+            with self.assertRaisesRegex(SourceRegistryError,'platform_unavailable'):
+                registry.snapshot_document_current(now=NOW)
+            opener.assert_not_called()
 
 
 class LinuxFileMetadataTests(unittest.TestCase):

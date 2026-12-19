@@ -29,6 +29,23 @@ family-security = [
     "pycparser==2.23; platform_python_implementation != 'PyPy'",
     "typing-extensions==4.15.0; python_version < '3.11'",
 ]
+google-oauth-operator = [
+    "certifi==2026.11.20",
+    "cffi==2.1.1; platform_python_implementation != 'PyPy'",
+    "charset-normalizer==3.5.3",
+    "cryptography==51.0.1",
+    "google-auth==2.63.5",
+    "google-auth-oauthlib==1.5.0",
+    "idna==3.22",
+    "oauthlib==4.0.1",
+    "pyasn1==0.6.5",
+    "pyasn1-modules==0.4.2",
+    "pycparser==2.23; platform_python_implementation != 'PyPy'",
+    "requests==2.34.2",
+    "requests-oauthlib==2.0.0",
+    "typing-extensions==4.15.0; python_version < '3.11'",
+    "urllib3==2.8.0",
+]
 
 [project.scripts]
 home-mcp-server = "home_mcp_server.server:main"
