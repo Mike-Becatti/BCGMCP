@@ -911,7 +911,15 @@ def main(argv=None):
         return 0
     except CalendarError as error:
         key = error.args[0] if len(error.args) == 1 and type(error.args[0]) is str else None
-        if args == ['connect'] and key in LOCAL_CODES:
+        if args == ['refresh']:
+            # Only fixed categories cross the private operator boundary.
+            if key == 'calendar.flow_clock_early': return 31
+            if key == 'calendar.flow_refresh_exchange_rejected': return 32
+            if key == 'calendar.flow_scope_changed': return 33
+            if key and key.startswith('calendar.flow_refresh_exchange_'): return 34
+            if key and (key == 'calendar.flow_invalid_identity' or key.startswith('calendar.flow_refresh_identity_')): return 35
+            return 36
+        if args in (['connect'],['reconnect']) and key in LOCAL_CODES:
             print("Home Calendar setup code: " + LOCAL_CODES[key], file=sys.stderr)
             return 1
     except GoogleOperatorError as error:

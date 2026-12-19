@@ -38,7 +38,7 @@ def _fail(code):
 
 
 def _initial_step(stage, call, *args, **kwargs):
-    """Classify first-consent failures without forwarding SDK or provider messages."""
+    """Classify setup failures without forwarding SDK or provider messages."""
     try:
         return call(*args, **kwargs)
     except _Failure:
@@ -311,11 +311,26 @@ class GoogleSetupFlow:
                 or header.get("typ","JWT")!="JWT" or type(header.get("kid")) is not str
                 or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}",header["kid"])):
             _fail("invalid_identity")
+        from google.auth.exceptions import InvalidValue
+        certificates=None
         def request(url,method="GET",**kwargs):
+            nonlocal certificates
             _private_process()
             if url!=CERTS or method!="GET" or kwargs: _fail("invalid_transport")
-            return SimpleNamespace(status=200,data=json.dumps(dict(self._http.certificates(budget=budget))).encode())
-        claims=id_token.verify_oauth2_token(encoded,request,audience=self._profile.client_id,clock_skew_in_seconds=0)
+            if certificates is None:
+                certificates=json.dumps(dict(self._http.certificates(budget=budget))).encode()
+            return SimpleNamespace(status=200,data=certificates)
+        # Docker Desktop can lag Google's whole-second iat. Never extend expiry,
+        # relax verification, repeat the POST, or request a second certificate set.
+        for attempt in range(2):
+            try:
+                claims=id_token.verify_oauth2_token(encoded,request,audience=self._profile.client_id,clock_skew_in_seconds=0)
+                break
+            except InvalidValue as exc:
+                if not str(exc).startswith("Token used too early,"): raise
+                if attempt or certificates is None: _fail("clock_early")
+                time.sleep(1.1)
+                budget._complete()
         now=self._now().timestamp()
         if (type(claims) is not dict or claims.get("iss") not in {"accounts.google.com","https://accounts.google.com"}
                 or type(claims.get("aud")) is not str or claims["aud"]!=self._profile.client_id
@@ -455,7 +470,7 @@ class GoogleSetupFlow:
             session=self._session(context)
             try:
                 self._session_locked(session)
-                session.refresh_token(TOKEN,refresh_token=refresh_bytes.decode("ascii"),client_id=self._profile.client_id,
+                _initial_step("refresh_exchange",session.refresh_token,TOKEN,refresh_token=refresh_bytes.decode("ascii"),client_id=self._profile.client_id,
                                       client_secret=self._secret.reveal().decode(),timeout=10,verify=True,proxies={})
                 raw=context.raw
                 if raw is None: _fail("incomplete_grant")
@@ -464,7 +479,7 @@ class GoogleSetupFlow:
                 if lifetime<=0: _fail("credential_expired")
                 context.lease=context.started_mono+lifetime
                 if raw.id_token is not None:
-                    claims=self._verify(raw.id_token,None,context.budget,initial=False,expected_sub=provider_subject)
+                    claims=_initial_step("refresh_identity",self._verify,raw.id_token,None,context.budget,initial=False,expected_sub=provider_subject)
                     self._access_binding(claims,raw.access_token)
                 expires=context.started_utc+timedelta(seconds=lifetime)
                 if self._mono()>=context.lease or self._now()>=expires: _fail("credential_expired")

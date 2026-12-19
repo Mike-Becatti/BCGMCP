@@ -392,6 +392,25 @@ assert 'google_auth_oauthlib' not in sys.modules
         self.assertEqual(len(self.connections),2)
         self.assertEqual(self.connections[1].calls[0][0],("GET","/oauth2/v1/certs"))
 
+    def test_refresh_clock_boundary_rechecks_only_local_signature(self):
+        from google.auth import _helpers
+        now=self.utc.replace(microsecond=0)
+        for ahead in (1,20):
+            self.elapsed=0.0
+            count=len(self.connections)
+            self.responses=[Response({"access_token":"synthetic-access","token_type":"Bearer","expires_in":3600,
+                                      "id_token":self.refresh_identity(iat=int(now.timestamp())+ahead)}),
+                            Response({"synthetic-key":self.pem})]
+            def sleep(seconds): self.elapsed+=seconds
+            with patch.object(module.time,'sleep',side_effect=sleep), patch.object(_helpers,'utcnow',side_effect=lambda:(now+timedelta(seconds=self.elapsed)).replace(tzinfo=None)):
+                if ahead==1:
+                    grant=self.known()
+                    self.assertEqual(grant.expires_at,self.utc+timedelta(seconds=3540))
+                else:
+                    self.assertEqual(self.denied(self.known),'calendar.flow_clock_early')
+            self.assertEqual(self.elapsed,1.1)
+            self.assertEqual(len(self.connections)-count,2)
+
     def test_known_account_any_returned_nonce_fails_after_signature_verification(self):
         self.responses=[Response({"access_token":"synthetic-access","token_type":"Bearer","expires_in":3600,
                                   "id_token":self.refresh_identity(nonce="synthetic-uncomparable-nonce")}),
@@ -412,7 +431,7 @@ assert 'google_auth_oauthlib' not in sys.modules
         self.responses=[Response({"access_token":"synthetic-access","token_type":"Bearer","expires_in":3600,"scope":"openid"})]
         self.denied(self.known)
         self.responses=[Response({"error":"invalid_grant","error_description":"PRIVATE"},status=400)]
-        self.assertEqual(self.denied(self.known),"calendar.flow_unavailable")
+        self.assertEqual(self.denied(self.known),"calendar.flow_refresh_exchange_rejected")
         self.responses=[Response({"access_token":"synthetic-access","token_type":"Bearer","expires_in":86400})]
         result=self.known()
         self.assertEqual(result.provider_expires_in,86400)
