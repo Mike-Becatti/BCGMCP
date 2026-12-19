@@ -54,7 +54,8 @@ def chat(tmp_path):
 def test_natural_flow_and_session_scoping(chat):
     r = chat.send("How hectic is my Saturday shaping up to be?")
     assert r.status_code == 200 and r.headers["X-Home-Calendar"] == "1"
-    assert r.json()["message"] == "Practice is at noon."
+    assert r.json()["message"].startswith("Practice is at noon.\n\n")
+    assert r.json()["message"].endswith("12:00 PM to 1:00 PM \u2014 Practice")
     data = chat.model.calls[-1]
     assert list(data["events"][0]) == ["title", "start", "end", "all_day"]
     assert all(s not in json.dumps(data) for s in (SOURCE, READ, "public-envelope", "Public calendar"))
@@ -153,3 +154,33 @@ def test_summary_failure_falls_back_to_local_result(chat):
     r = chat.send("Do we have much on?")
     assert "Practice" in r.text and "12:00 PM" in r.text
     assert len(chat.model.calls) == 2
+
+
+def test_afternoon_followup_keeps_all_day_and_repeated_titles_despite_partial_intro(chat):
+    # The simulated model only mentions Practice, omitting all other events.
+    chat.events.extend([event("Early", 11, ordinary=True), event("Practice", 15, ordinary=True),
+                        event("Evening", 18, ordinary=True)])
+    for i in range(4):
+        item = event(f"All-day event {i}", i, ordinary=True)
+        item["span"] = {"kind": "date", "start": "2026-01-03", "end_exclusive": "2026-01-04"}
+        chat.events.append(item)
+    first = chat.send("How busy is Saturday?").json()
+    assert len(first["message"].split("\n\n")[-1].splitlines()[1:]) == 8
+    chat.model.plan = plan(from_minute=720, until_minute=1080)
+    second = chat.send("What about just the afternoons?", first["conversation_id"]).json()
+    header, *rows = second["message"].split("\n\n")[-1].splitlines()
+    assert header.endswith("6 events")
+    assert len(rows) == 6
+    assert [row.split(" \u2014 ", 1)[1] for row in rows] == [
+        "All-day event 0", "All-day event 1", "All-day event 2", "All-day event 3", "Practice", "Practice"]
+    assert "12:00 PM" in rows[4] and "3:00 PM" in rows[5]
+
+
+@pytest.mark.parametrize("count", [26, 41])
+def test_complete_agenda_even_above_previous_cutoff_or_summary_budget(chat, count):
+    chat.events[:] = [dict(event(f"Session {i}", 13, ordinary=True),
+                           id=f"00000000-0000-4000-8000-{i+1:012}") for i in range(count)]
+    result = chat.send("How packed is today?").json()["message"]
+    rows = result.split("\n\n")[-1].splitlines()[1:]
+    assert [row.split(" \u2014 ", 1)[1] for row in rows] == [f"Session {i}" for i in range(count)]
+    assert len(chat.model.calls) == (2 if count <= 40 else 1)

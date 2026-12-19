@@ -59,7 +59,7 @@ Check the last result with `Get-ScheduledTaskInfo -TaskName 'BCG Home Calendar R
 
 ## Schedule questions in Home Chat
 
-Ask in your own words, then follow up. For example, try "How busy are we next week?", "Just the afternoons", then "Any conflicts?" Home can read up to seven consecutive days at a time. Editing stays in Google Calendar. Check the Calendar tab for the underlying schedule, especially before making plans.
+Ask in your own words, then follow up. For example, try "How busy are we next week?", "Just the afternoons", then "Any conflicts?" Home can read up to seven consecutive days at a time. Home builds the agenda from every matching visible event, including all-day events when you filter by time of day. A model introduction is optional. Editing stays in Google Calendar. Check the Calendar tab for the underlying schedule, especially before making plans.
 
 Home sends the question, date context and recent questions and plans to the configured OpenAI API. Avoid typing private details into Chat. Only the server chooses the signed-in calendar and checks the session and per-event access. It fetches fresh summaries on each turn. A second, tool-free model call may receive ordinary titles and times only when the selected events are all approved for disclosure. Mixed, protected and unclassified results stay local. Home calculates availability from visible busy events. For Kids, an opening never implies a Parent is free.
 
