@@ -6,7 +6,7 @@ param([switch]$CheckOnly)
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $operator='home-google-operator@sha256:5b0b33d1e29a2f7319a5115d9807ac4aecf1a5f7ad9bafece034999214790624'
-$appImage='home-family-calendar-candidate@sha256:4c9e503379b7bdd9c34d6e80ddb3671f5727bbaa094fff21ddd73393ba946855'
+$appImage='home-family-calendar-candidate@sha256:d997154e713b039c78b9769dd76f8b367fd4218209617576d2dd515756784b55'
 $pending=Join-Path $PSScriptRoot 'refresh.pending'
 $published=Join-Path $PSScriptRoot 'last-refresh.utc'
 try {
