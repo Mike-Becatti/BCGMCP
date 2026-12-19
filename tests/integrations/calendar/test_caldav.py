@@ -44,11 +44,14 @@ class CaldavTests(unittest.TestCase):
         home = "https://p42-caldav.icloud.com/123/calendars/"
         fake = Fake(xml(response("/", '<d:current-user-principal><d:href>' + principal + '</d:href></d:current-user-principal>')),
                     xml(response(principal, '<c:calendar-home-set><d:href>' + home + '</d:href></c:calendar-home-set>')),
-                    xml(response(COLLECTION, '<d:resourcetype><d:collection/><c:calendar/></d:resourcetype>'
+                    xml(response(COLLECTION, '<d:displayname>Example shared calendar</d:displayname><d:resourcetype><d:collection/><c:calendar/></d:resourcetype>'
                                  '<d:supported-report-set><d:supported-report><d:report><d:sync-collection/></d:report></d:supported-report></d:supported-report-set>')))
         result = adapter(fake).discover()
         self.assertEqual(result[0].url, COLLECTION)
         self.assertTrue(result[0].supports_sync)
+        self.assertIn(b"<d:displayname/>", fake.calls[-1][3])
+        self.assertEqual(result[0].display_name, "Example shared calendar")
+        self.assertNotIn("Example shared calendar", repr(result[0]))
         self.assertEqual([c[0] for c in fake.calls], ["PROPFIND"] * 3)
         self.assertEqual(fake.calls[-1][2]["Depth"], "1")
 
