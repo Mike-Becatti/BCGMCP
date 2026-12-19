@@ -3,6 +3,7 @@ import Tasks, { HumanReview, Review } from './Tasks';
 import { ActionStatus, api, ApiError, receiptText, reviewExpired, SubmissionGate } from './requests';
 import CalendarWorkspace from './CalendarWorkspace';
 import { sourceHttp } from './sourceHttp';
+import { scheduleQuestion, scheduleAnswer } from './calendarChat';
 import DevicesWorkspace from './DevicesWorkspace';
 import { deviceHttp } from './deviceHttp';
 
@@ -17,6 +18,7 @@ type ChatMessage = {
   id: string;
   role: "user" | "assistant";
   content: string;
+  calendar?: boolean;
 };
 
 type PendingAction = {
@@ -103,6 +105,7 @@ export default function App() {
   const [now, setNow] = useState(Date.now());
   const sent = useRef(new SubmissionGate());
   const bottom = useRef<HTMLDivElement>(null);
+  const calendarRequest = useRef<AbortController | null>(null);
   const chatHeading = useRef<HTMLHeadingElement>(null);
   const anyBusy = busy || taskBusy.todoist || taskBusy.trello;
   const epoch = useRef(0);
@@ -122,6 +125,7 @@ export default function App() {
   useEffect(() => { void checkSession(); }, []);
   function clearPrivateState() {
     // Invalidate async work synchronously, before React renders/unmounts children.
+    calendarRequest.current?.abort();
     epoch.current++; setSessionEpoch(epoch.current);
     setIdentity(null); setMessages([]); setDraft(''); setConversationId(null); setPending(null);
     setSubmitted(false); setCancellationRequested(false); setActionStatus(null); sent.current = new SubmissionGate();
@@ -132,7 +136,7 @@ export default function App() {
   useEffect(() => {
     const ended = () => sessionEnded();
     window.addEventListener('home-session-expired', ended);
-    return () => { epoch.current++; window.removeEventListener('home-session-expired', ended); };
+    return () => { calendarRequest.current?.abort(); epoch.current++; window.removeEventListener('home-session-expired', ended); };
   }, []);
   useEffect(() => {
     if (!pending && !challenge) return;
@@ -152,8 +156,30 @@ export default function App() {
     const started = epoch.current;
     setError(null);
     setBusy(true);
-    setMessages((current) => [...current, { id: crypto.randomUUID(), role: "user", content }]);
+    setMessages((current) => [...current.filter(m => !m.calendar), { id: crypto.randomUUID(), role: "user", content }]);
     try {
+      const period = scheduleQuestion(content);
+      if (period) {
+        // Keep schedule answers in this view only, out of the model and conversation history.
+        const controller = new AbortController();
+        calendarRequest.current = controller;
+        try {
+          const answer = await scheduleAnswer(period, sourceHttp, controller.signal);
+          if (controller.signal.aborted || epoch.current !== started) return;
+          setDraft(current => current.trim() === content ? '' : current);
+          setMessages(current => [...current.filter(m => !m.calendar), {
+            id: crypto.randomUUID(), role: 'assistant', content: answer, calendar: true,
+          }]);
+        } catch (error) {
+          if (controller.signal.aborted || epoch.current !== started) return;
+          if (error instanceof ApiError && error.status === 401) sessionEnded();
+          else setError(error instanceof ApiError && error.status === 403
+            ? 'Calendar is unavailable to this account.' : 'I couldn’t read your calendar. Open Calendar to check the connection.');
+        } finally {
+          if (calendarRequest.current === controller) calendarRequest.current = null;
+        }
+        return;
+      }
       const result = await api<ChatResponse>("/api/chat", {
         method: "POST",
         headers: requestHeaders(true),
@@ -354,7 +380,7 @@ export default function App() {
         </span><button className="sign-out" onClick={logout} disabled={anyBusy}>Sign out</button></div>
       </header>
 
-      <nav className="home-tabs" aria-label="Home sections">{([['chat', 'Chat'], ['todoist', 'My routines'], ['trello', 'Home board'], ['calendar', 'Calendar'], ['devices', 'Devices']] as const).map(([id, label]) => <button key={id} aria-current={screen === id ? 'page' : undefined} disabled={anyBusy} onClick={() => { setScreen(id); if (id === 'todoist' || id === 'trello') setVisited(current => current.includes(id) ? current : [...current, id]); }}>{label}</button>)}</nav>
+      <nav className="home-tabs" aria-label="Home sections">{([['chat', 'Chat'], ['todoist', 'My routines'], ['trello', 'Home board'], ['calendar', 'Calendar'], ['devices', 'Devices']] as const).map(([id, label]) => <button key={id} aria-current={screen === id ? 'page' : undefined} disabled={anyBusy} onClick={() => { if (id !== "chat") { calendarRequest.current?.abort(); setMessages(current => current.filter(m => !m.calendar)); } setScreen(id); if (id === 'todoist' || id === 'trello') setVisited(current => current.includes(id) ? current : [...current, id]); }}>{label}</button>)}</nav>
 
       {screen === 'calendar' && <div className="section-panel"><CalendarWorkspace key={sessionEpoch} requestKey={String(sessionEpoch)} view={sourceHttp.view} read={sourceHttp.read} onReauthenticate={() => { if (epoch.current === sessionEpoch) sessionEnded(); }} /></div>}
       {screen === 'devices' && <div className="section-panel"><DevicesWorkspace key={sessionEpoch} requestKey={String(sessionEpoch)} view={deviceHttp.view} read={deviceHttp.read} onReauthenticate={() => { if (epoch.current === sessionEpoch && currentDeviceEntry && deviceEntry.current === currentDeviceEntry) sessionEnded(); }} /></div>}
@@ -368,9 +394,9 @@ export default function App() {
           <div className="welcome">
             <div className="welcome-icon">⌂</div>
             <h2>What can I help with?</h2>
-            <p>Ask about family routines or the Home board. I’ll always ask before changing anything.</p>
+            <p>Ask about your calendar, family routines or the Home board. I’ll always ask before changing anything.</p>
             <div className="suggestions">
-              {["What’s on our Home board?", "Show today’s routines", "Help me add a family task"].map((text) => (
+              {["What do I have tomorrow?", "What’s on our Home board?", "Show today’s routines", "Help me add a family task"].map((text) => (
                 <button key={text} type="button" onClick={() => setDraft(text)}>{text}</button>
               ))}
             </div>
