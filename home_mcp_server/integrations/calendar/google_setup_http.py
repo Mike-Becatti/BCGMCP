@@ -408,7 +408,9 @@ class FixedGoogleSetupHttp:
             self._local(budget,access_token)
             if type(account) is not GoogleAccountMetadata:
                 _fail("invalid_request")
-            params = {"maxResults":"64","showDeleted":"false",
+            # Only request calendars eligible for this family connection. Read-only
+            # subscriptions can have incomplete metadata and cannot show private events.
+            params = {"maxResults":"64","showDeleted":"false","minAccessRole":"writer",
                       "fields":"kind,items(id,summary,timeZone,accessRole,deleted),nextPageToken"}
             choices,ids,cursors = [],set(),set()
             while True:

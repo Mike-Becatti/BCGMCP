@@ -433,6 +433,19 @@ class OperatorSetupTests(unittest.TestCase):
         review['rows'][0]['normal']='hidden'
         with self.assertRaises(op.GoogleOperatorError):op._decode_sharing_review(op._metadata_bytes(review))
 
+    def test_cli_displays_only_fixed_connection_codes(self):
+        import io
+        for message in ("calendar.callback_calendars_rejected","calendar.callback_PRIVATE",
+                        "calendar.callback_exchange_rejected PRIVATE"):
+            err=io.StringIO()
+            with patch.object(op.GoogleCalendarOperator,'connect',side_effect=op.CalendarError(message)), patch('sys.stderr',err):
+                self.assertEqual(op.main(['connect']),1)
+            self.assertNotIn("PRIVATE",err.getvalue())
+            if message=="calendar.callback_calendars_rejected":
+                self.assertEqual(err.getvalue().strip(),"Home Calendar setup code: CALENDARS_REJECTED")
+            else:
+                self.assertNotIn("setup code:",err.getvalue())
+
     def test_real_cli_initialize_and_prepare_prompts_only_human_choices(self):
         import io
         for key in (30, 40, 50):

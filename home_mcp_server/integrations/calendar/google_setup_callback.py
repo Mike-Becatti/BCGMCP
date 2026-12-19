@@ -22,7 +22,20 @@ class CallbackMode(str, Enum):
 MAX_HEADERS = 12288
 MAX_QUERY = 8192
 MAX_FIELDS = 32
-_PAGE = b"<!doctype html><html><head><title>Calendar setup</title></head><body>Return to the local operator terminal for the setup result.</body></html>"
+_ACCEPTED = b"<!doctype html><title>Calendar setup</title><p>Google account verified. Return to PowerShell to choose the family calendar. Setup is not yet complete.</p>"
+_REJECTED = b"<!doctype html><title>Calendar setup</title><p>Home could not complete the Google connection. Check PowerShell for the setup code. Do not reload this page.</p>"
+
+# Only these constant codes cross the local operator boundary. Never pass
+# exception text, callback fields or the provider response through to the CLI.
+_CODES = {
+    "invalid_callback", "consent_denied", "incomplete_grant", "missing_refresh",
+    "missing_identity", "invalid_identity", "invalid_transport", "credential_expired",
+    "unavailable", "invalid_clock",
+} | {stage + "_" + suffix for stage in ("exchange", "identity", "calendars")
+     for suffix in ("rejected", "response", "unavailable", "limit", "format", "validation")}
+_FLOW_CODES = {"calendar.flow_" + code: code for code in _CODES}
+LOCAL_CODES = {"calendar.callback_" + code: code.upper()
+               for code in _CODES | {"listener", "request", "failed", "bind_failed", "begin_failed"}}
 
 
 def _private():
@@ -175,10 +188,11 @@ class LocalGoogleSetupCallback:
     @staticmethod
     def _reply(connection, success):
         status = b"200 OK" if success else b"400 Bad Request"
+        page = _ACCEPTED if success else _REJECTED
         reply = (b"HTTP/1.1 " + status + b"\r\nConnection: close\r\nContent-Type: text/html; charset=utf-8\r\n"
                  b"Cache-Control: no-store\r\nPragma: no-cache\r\nReferrer-Policy: no-referrer\r\n"
                  b"Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n"
-                 b"X-Content-Type-Options: nosniff\r\nContent-Length: " + str(len(_PAGE)).encode() + b"\r\n\r\n" + _PAGE)
+                 b"X-Content-Type-Options: nosniff\r\nContent-Length: " + str(len(page)).encode() + b"\r\n\r\n" + page)
         try:
             connection.settimeout(1)
             connection.sendall(reply)
@@ -196,6 +210,7 @@ class LocalGoogleSetupCallback:
         result = None
         failure = None
         try:
+            stage = "listener"
             remaining = self._deadline - time.monotonic()
             if remaining <= 0:
                 raise ValueError
@@ -203,11 +218,16 @@ class LocalGoogleSetupCallback:
             connection, peer = listener.accept()
             if self._mode is CallbackMode.HOST_LOOPBACK and peer[0] != "127.0.0.1":
                 raise ValueError
+            stage = "request"
             query = self._read(connection)
+            stage = "failed"
             result = self._flow.finish_callback(method="GET", host=self._target.netloc,
                                                 path=self._target.path, query=query)
+        except CalendarError as error:
+            key = error.args[0] if len(error.args) == 1 and type(error.args[0]) is str else None
+            failure = _FLOW_CODES.get(key, stage)
         except Exception:
-            failure = "failed"  # no request, OAuth exception, traceback or cause escapes
+            failure = stage
         finally:
             if connection is not None:
                 self._reply(connection, failure is None)

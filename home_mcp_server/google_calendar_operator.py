@@ -21,7 +21,8 @@ from uuid import UUID, uuid4
 
 from . import google_calendar_setup as publication
 from .integrations.calendar.google_oauth_contracts import OAuthClientProfile, OAuthFlow, GoogleReadScope
-from .integrations.calendar.google_setup_callback import LocalGoogleSetupCallback, CallbackMode
+from .integrations.calendar.google_setup_callback import LocalGoogleSetupCallback, CallbackMode, LOCAL_CODES
+from .integrations.calendar.models import CalendarError
 from .integrations.calendar.google_setup_flow import GoogleSetupFlow
 from .integrations.calendar.google_setup_http import FixedGoogleSetupHttp
 from .security.contracts import SecretValue
@@ -908,6 +909,11 @@ def main(argv=None):
         else:result=operator.connect(present_consent=present,select_calendars=_select_family_calendar)
         print(result.state)
         return 0
+    except CalendarError as error:
+        key = error.args[0] if len(error.args) == 1 and type(error.args[0]) is str else None
+        if args == ['connect'] and key in LOCAL_CODES:
+            print("Home Calendar setup code: " + LOCAL_CODES[key], file=sys.stderr)
+            return 1
     except GoogleOperatorError as error:
         if str(error)=='google_operator.need_refresh':
             print('Refresh access first, then prepare sharing again.',file=sys.stderr)

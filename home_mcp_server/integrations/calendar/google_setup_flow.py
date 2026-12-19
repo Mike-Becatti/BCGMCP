@@ -37,6 +37,27 @@ def _fail(code):
     raise _Failure("calendar.flow_"+code)
 
 
+def _initial_step(stage, call, *args, **kwargs):
+    """Classify first-consent failures without forwarding SDK or provider messages."""
+    try:
+        return call(*args, **kwargs)
+    except _Failure:
+        raise
+    except CalendarError as error:
+        reason = error.args[0] if len(error.args) == 1 and type(error.args[0]) is str else None
+        suffix = {
+            "calendar.setup_provider_rejected": "rejected",
+            "calendar.setup_invalid_response": "response",
+            "calendar.setup_response_too_large": "limit",
+            "calendar.setup_budget_exhausted": "limit",
+            "calendar.setup_unavailable": "unavailable",
+            "calendar.setup_invalid_secret": "format",
+        }.get(reason, "validation")
+    except Exception:
+        suffix = "validation"
+    _fail(stage + "_" + suffix)
+
+
 def _private_process():
     if logging.root.manager.disable < sys.maxsize:
         raise CalendarError("calendar.flow_private_process_required")
@@ -227,8 +248,13 @@ class GoogleSetupFlow:
                     or "scope" in form and set(form["scope"].split())!={s.value for s in context.approved_scopes}):
                 _fail("invalid_transport")
             raw=self._http.refresh(self._profile,client_secret=self._secret,refresh_token=context.refresh_token,budget=context.budget)
-        if context.kind is SetupOperation.INITIAL and (raw.scopes is None or set(raw.scopes)!=set(SCOPES) or raw.refresh_token is None or raw.id_token is None):
-            _fail("incomplete_grant")
+        if context.kind is SetupOperation.INITIAL:
+            if raw.scopes is None or set(raw.scopes) != set(SCOPES):
+                _fail("incomplete_grant")
+            if raw.refresh_token is None:
+                _fail("missing_refresh")
+            if raw.id_token is None:
+                _fail("missing_identity")
         if context.kind is SetupOperation.REFRESH and raw.scopes is not None and set(raw.scopes)!=set(context.approved_scopes):
             _fail("scope_changed")
         context.raw=raw
@@ -372,9 +398,11 @@ class GoogleSetupFlow:
                 context.code=SecretValue(values["code"].encode())
                 self._operation(context)
                 self._session_locked(pending.session)
-                pending.flow.fetch_token(code=values["code"],include_client_id=True,timeout=10,verify=True,proxies={})
-                grant=self._grant(context,pending.nonce)
-                choices=self._http.calendar_choices(grant.account,grant.access_token,budget=context.budget)
+                _initial_step("exchange", pending.flow.fetch_token, code=values["code"],
+                              include_client_id=True, timeout=10, verify=True, proxies={})
+                grant = _initial_step("identity", self._grant, context, pending.nonce)
+                choices = _initial_step("calendars", self._http.calendar_choices,
+                                        grant.account, grant.access_token, budget=context.budget)
                 if self._mono()>=grant.expires_monotonic or self._now()>=grant.expires_at: _fail("credential_expired")
                 self._expected_sub=grant.account.provider_account_key
                 self._current_grant=grant

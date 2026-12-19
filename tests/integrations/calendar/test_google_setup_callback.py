@@ -88,6 +88,7 @@ class CallbackTests(unittest.TestCase):
         params = self.begin(receiver); self.fx.replies(params)
         result, error, page = self.exchange(receiver, self.request(params))
         self.assertIsNone(error)
+        self.assertIn(b"Google account verified",page)
         self.assertEqual(result.grant.account.provider_account_key, "synthetic-sub")
         self.assertEqual(len(self.fx.connections), 3)
         self.assertEqual(result.choices.choices, ())
@@ -173,9 +174,31 @@ class CallbackTests(unittest.TestCase):
                 self.safe_error(error)
                 self.assertNotIn(b"PRIVATE", page)
                 self.assertIn(b"400 Bad Request", page)
+                self.assertIn(b"could not complete",page)
+                self.assertEqual(module.LOCAL_CODES[str(error)],
+                                 "EXCHANGE_REJECTED" if provider_failure else "INVALID_CALLBACK")
                 with self.assertRaises(CalendarError): receiver.receive()
         self.assertEqual(output.getvalue(), ""); self.assertEqual(errors.getvalue(), "")
         self.assertEqual(len(self.fx.connections), 1)
+
+    def test_distinct_sanitized_connection_stages(self):
+        for code in ("MISSING_REFRESH", "INVALID_IDENTITY", "CALENDARS_RESPONSE", "CALENDARS_REJECTED"):
+            with self.subTest(code=code):
+                receiver = self.receiver()
+                params = self.begin(receiver)
+                self.fx.replies(params, claims={"nonce":"PRIVATE"} if code=="INVALID_IDENTITY" else None)
+                if code=="MISSING_REFRESH":
+                    self.fx.responses[0]=fixtures.Response({"access_token":"PRIVATE","expires_in":3600,
+                        "id_token":"PRIVATE","token_type":"Bearer","scope":params["scope"]})
+                elif code.startswith("CALENDARS"):
+                    self.fx.responses[-1]=fixtures.Response({"PRIVATE":"reply"},
+                        status=403 if code=="CALENDARS_REJECTED" else 200)
+                _, error, page = self.exchange(receiver,self.request(params))
+                self.safe_error(error)
+                self.assertEqual(module.LOCAL_CODES[str(error)],code)
+                self.assertNotIn(b"PRIVATE",page)
+                self.assertNotIn(code.encode(),page)
+                self.closed()
 
     def test_wait_and_request_timeout_close_and_bound_single_attempt(self):
         receiver = self.receiver(wait_seconds=.03); self.begin(receiver)

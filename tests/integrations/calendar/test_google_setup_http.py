@@ -252,6 +252,7 @@ class SetupHttpTests(unittest.TestCase):
             parsed=urlsplit(args[1]);params=parse_qs(parsed.query)
             self.assertEqual(parsed.path,"/calendar/v3/users/me/calendarList")
             self.assertEqual(params["maxResults"],["64"])
+            self.assertEqual(params["minAccessRole"],["writer"])
             self.assertEqual(params["showDeleted"],["false"])
             self.assertEqual(params["fields"],["kind,items(id,summary,timeZone,accessRole,deleted),nextPageToken"])
             self.assertEqual(kwargs["headers"]["Authorization"],"Bearer synthetic-access")
