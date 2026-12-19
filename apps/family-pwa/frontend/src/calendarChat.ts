@@ -2,15 +2,37 @@ import { decodeCalendarRead, decodeCalendarSourceView, type CalendarWorkspacePor
 
 type Period = 'today' | 'tomorrow' | 'this week' | 'next week';
 
-// Only complete read questions are shortcuts. Never reinterpret an edit, a
-// task request or a compound instruction as a calendar lookup.
-export function scheduleQuestion(text: string): Period | null {
-  const words = text.trim().toLowerCase().replace(/’/g, "'").replace(/[?.!]+$/, '').replace(/\s+/g, ' ').trim();
-  const match = /^(.*?) (?:for |on )?(today|tomorrow|this week|next week)$/.exec(words);
-  if (!match) return null;
-  const query = match[1].replace(/^please /, '');
-  return /^(?:what (?:do (?:i|we) have|have (?:i|we) got)(?: (?:scheduled|planned|going on|on (?:my|our|the) calendar))?|what(?:'s|s| is) (?:on (?:my|our|the|the family) (?:calendar|schedule|agenda)|(?:my|our|the) (?:schedule|agenda)|happening|going on|planned|scheduled)|(?:show|tell)(?: me)? (?:my|our|the) (?:calendar|schedule|agenda)|(?:my |our )?(?:calendar|schedule|agenda)|do (?:i|we) have (?:anything|plans)(?: scheduled)?)$/.test(query)
-    ? match[2] as Period : null;
+// Recognize a single calendar read. The only context carried forward is a
+// date range from the user's own question, never an event or model reply.
+const periods = /\b(today|tomorrow|this week|next week)\b/g;
+const normalize = (text: string) => text.toLowerCase().replace(/’/g, "'")
+  .replace(/[\s?.!]+$/, '').replace(/\s+/g, ' ').trim();
+
+export function scheduleQuestion(text: string, previous = ''): Period | null {
+  const words = normalize(text).replace(/^(?:please |(?:can|could|would) you (?:please )?)/, '')
+    .replace(/,? please$/, '');
+  if (/^(?:i (?:mean|meant) )?(?:show (?:me )?)?(?:(?:my|our|the) )?(?:family )?(?:calendar|schedule|agenda)$/.test(words)) {
+    const prior = normalize(previous).match(periods);
+    return prior?.length === 1 ? prior[0] as Period : 'today';
+  }
+  const hits = words.match(periods);
+  if (hits?.length !== 1) return null;
+  const period = hits[0] as Period;
+  const ask = words.replace(periods, '@');
+  if (/^(?:(?:and|for|how about|what about|show me|anything|now) )?@$/.test(ask)) {
+    return previous && /\b(trello|todoist|tasks?|routines?|board|cards?)\b/.test(normalize(previous)) ? null : period;
+  }
+  const patterns = [
+    /^(?:what (?:does|will)|how (?:does|will)) @ look(?: like)?(?: for (?:me|us))?$/,
+    /^(?:what (?:does|will)|how (?:does|will)) (?:my |our |the )?(?:calendar|schedule|agenda) look(?: like)? (?:for |on )?@$/,
+    /^(?:show (?:me )?|what(?:'s|s| is) )?@(?:'s)? (?:calendar|events|schedule|agenda|appointments)$/,
+    /^what (?:events? |appointments? |meetings? |plans? )?(?:do (?:i|we) have|have (?:i|we) got)(?: (?:scheduled|planned|going on|on (?:my|our|the) (?:schedule|calendar)))? (?:for |on )?@$/,
+    /^what(?:'s|s| is) (?:happening|going on|planned|scheduled|coming up)(?: for (?:me|us))? (?:for |on )?@$/,
+    /^(?:what(?:'s|s| is) (?:on )?|(?:show|tell|give)(?: me)? |what about |how about )?(?:(?:my|our|the) )?(?:family )?(?:calendar|schedule|agenda|events|appointments|meetings|plans) (?:for |on )?@$/,
+    /^(?:do (?:i|we) have|are there) (?:anything|plans|any (?:events|appointments|meetings))(?: scheduled)? (?:for |on )?@$/,
+    /^(?:show me )?what(?:'s|s| is) on (?:my|our|the) (?:family )?(?:calendar|schedule|agenda) (?:for |on )?@$/,
+  ];
+  return patterns.some(pattern => pattern.test(ask)) ? period : null;
 }
 
 // The server's today is a calendar date in the source zone. Arithmetic on

@@ -15,6 +15,14 @@ test('only route standalone calendar reads',()=>{
   for (const q of ['what do i have tomorrow','What do I have tomorrow?', 'What’s on my calendar tomorrow?', 'What do we have scheduled for tomorrow?', 'show me my schedule tomorrow']) assert.equal(scheduleQuestion(q),'tomorrow');
   assert.equal(scheduleQuestion('what do I have this week'),'this week');
   assert.equal(scheduleQuestion('what do i have on my calendar today?'),'today');
+  for (const question of ['What does next week look like?', 'Next week', 'And next week?', 'How about next week?', 'What about next week?', "Show me next week’s calendar", 'Show me my calendar for next week', 'What events do I have next week?', 'What does my schedule look like next week?']) {
+    assert.equal(scheduleQuestion(question, 'What do I have tomorrow?'), 'next week', question);
+  }
+  assert.equal(scheduleQuestion('Calendar','What does next week look like?'),'next week');
+  assert.equal(scheduleQuestion('Calendar','My routines for next week'),'next week');
+  assert.equal(scheduleQuestion('What about next week?','Show my tasks tomorrow'),null);
+  assert.equal(scheduleQuestion('What does my Trello board look like next week?'),null);
+  assert.equal(scheduleQuestion('What do I have today and tomorrow?'),null);
   for(const q of ['move a meeting tomorrow','show my tasks tomorrow','what do i have tomorrow and add a task', 'show today’s routines','what is on my home board tomorrow?']) assert.equal(scheduleQuestion(q),null);
 });
 test('uses server day with DST and only requests titles, sorted and localized',async()=>{

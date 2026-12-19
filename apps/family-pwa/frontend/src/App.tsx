@@ -158,7 +158,8 @@ export default function App() {
     setBusy(true);
     setMessages((current) => [...current.filter(m => !m.calendar), { id: crypto.randomUUID(), role: "user", content }]);
     try {
-      const period = scheduleQuestion(content);
+      const previous = [...messages].reverse().find(message => message.role === 'user');
+      const period = scheduleQuestion(content, previous?.content);
       if (period) {
         // Keep schedule answers in this view only, out of the model and conversation history.
         const controller = new AbortController();

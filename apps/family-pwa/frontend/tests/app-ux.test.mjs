@@ -394,6 +394,11 @@ test('App answers tomorrow through the signed-in calendar, without posting chat 
     const view = sourceView();
     view.sources[0].supported_ceilings = ['summary', 'details'];
     if (path === '/api/source-reads/google/view') return response(view);
+    if (path.includes('kind=week')) return response({
+      schema_version:1, source_id:sid, calendar_timezone:'UTC', read_context:view.read_context, as_of:view.as_of,
+      window:{start:'2001-02-05T00:00:00Z',end:'2001-02-12T00:00:00Z'},page:{state:'complete'},
+      items:[{id:sid,projection:'summary',title:'Synthetic next week',busy:true,span:{kind:'date',start:'2001-02-06',end_exclusive:'2001-02-07'}}]
+    });
     if (path.startsWith('/api/source-reads/google/')) return response({
       schema_version:1, source_id:sid, calendar_timezone:'UTC', read_context:view.read_context, as_of:view.as_of,
       window:{start:'2001-02-04T00:00:00Z',end:'2001-02-05T00:00:00Z'},page:{state:'complete'},
@@ -409,8 +414,17 @@ test('App answers tomorrow through the signed-in calendar, without posting chat 
     tree = ui.app.render();
     assert.deepEqual(calls,['/api/source-reads/google/view','/api/source-reads/google/'+sid+'/calendar?chosen_date=2001-02-04&kind=day&ceiling=summary']);
     assert.match(content(tree),/Synthetic practice/);
+    for (const value of ['What does next week look like?', 'Calendar']) {
+      find(tree, 'textarea').props.onChange({target:{value}});
+      await find(ui.app.render(),'form').props.onSubmit({preventDefault() {}});
+      tree = ui.app.render();
+      assert.match(content(tree), /Synthetic next week/);
+      assert.doesNotMatch(content(tree), /Synthetic practice/);
+      assert.deepEqual(calls.slice(-2),['/api/source-reads/google/view','/api/source-reads/google/'+sid+'/calendar?chosen_date=2001-02-10&kind=week&ceiling=summary']);
+    }
+    assert.equal(calls.length,6);
     button(tree,'Calendar').props.onClick();
     button(ui.app.render(),'Chat').props.onClick();
-    assert.doesNotMatch(content(ui.app.render()),/Synthetic practice/);
+    assert.doesNotMatch(content(ui.app.render()),/Synthetic practice|Synthetic next week/);
   } finally {ui.cleanup();}
 });
