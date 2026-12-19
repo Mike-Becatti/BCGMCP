@@ -29,10 +29,8 @@ class CallbackTests(unittest.TestCase):
         self.fx = fixtures.FlowTests(methodName="runTest")
         self.fx.setUp()
         self.addCleanup(self.fx.doCleanups)
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))  # choose fixture port, not production fallback
-            self.port = probe.getsockname()[1]
-        self.fx.profile = replace(self.fx.profile, redirect_uri=f"http://127.0.0.1:{self.port}/oauth/callback")
+        self.fixture_port()
+        self.receiver_created = False
         self.real_connect = socket.socket.connect
         def local_only(sock, address):
             if address != ("127.0.0.1", self.port):
@@ -41,7 +39,18 @@ class CallbackTests(unittest.TestCase):
         guard = patch.object(socket.socket, "connect", local_only)
         guard.start(); self.addCleanup(guard.stop)
 
+    def fixture_port(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            self.port = probe.getsockname()[1]
+        self.fx.profile = replace(self.fx.profile, redirect_uri=f"http://127.0.0.1:{self.port}/oauth/callback")
+
     def receiver(self, **kwargs):
+        # Linux keeps the previous closed socket in TIME_WAIT across subtests.
+        # Pick a fresh fixture port rather than relaxing production bind rules.
+        if self.receiver_created:
+            self.fixture_port()
+        self.receiver_created = True
         receiver = module.LocalGoogleSetupCallback(self.fx.profile, self.fx.flow(), enabled=True, **kwargs)
         self.addCleanup(receiver.close)
         return receiver
@@ -154,9 +163,10 @@ class CallbackTests(unittest.TestCase):
         self.assertEqual(self.fx.connections, [])
 
     def test_oversized_query_and_header_have_no_provider(self):
-        for raw in (f"GET /oauth/callback?x=".encode()+b"a"*8192+f" HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n\r\n".encode(),
-                    b"GET /oauth/callback?x=x HTTP/1.1\r\nX: "+b"a"*13000+b"\r\n\r\n"):
+        for oversize_query in (True,False):
             receiver = self.receiver(); self.begin(receiver)
+            raw = (b"GET /oauth/callback?x="+b"a"*8192+f" HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n\r\n".encode()
+                   if oversize_query else b"GET /oauth/callback?x=x HTTP/1.1\r\nX: "+b"a"*13000+b"\r\n\r\n")
             _, error, _ = self.exchange(receiver, raw)
             self.safe_error(error); self.closed()
         self.assertEqual(self.fx.connections, [])

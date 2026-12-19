@@ -458,7 +458,9 @@ function Invoke-GoogleOperator {
         }
         return $result.Output
     }
-    if ($result.ExitCode -ne 0) { throw 'Operator command failed. Review the private local status; do not automatically retry an uncertain operation.' }
+    if ($result.ExitCode -ne 0) {
+        throw "Home Calendar step '$Command' stopped. Check the preceding setup code. Do not share the URL or rerun setup automatically."
+    }
     'Operator process exited successfully. Connection and activation are not independently verified by this launcher.'
 }
 

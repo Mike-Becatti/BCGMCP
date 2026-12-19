@@ -29,6 +29,10 @@ The server treats AW as a standalone word in the event title, including “aw”
 5. Follow the private consent URL on this computer. Allow only sign-in, read-only event access and read-only calendar list access. Pick **one** shared family calendar that the account can read including private details. Choose the two Parent numbers from the list. Verify both names and logins in the proposed Parent/Kid grouping. Type PREPARE to save the private review. This does not apply it.
 6. Stop when you see `sharing_prepared_NOT_applied`. Report only that status or a sanitized error. If interrupted, verify the last successful state before any retry. Use `-StartAt Connect` only after confirmed initialization with no connection. Use `-StartAt Review` only after confirmed connection while access is current. No automatic retries.
 
+### If the browser returns to Home but connection stops
+
+A browser redirect alone does not prove a connection. On error share only the fixed text after **Home Calendar setup code**. Never paste a URL, a callback query or a token. REQUEST and INVALID_CALLBACK indicate local callback problems. INCOMPLETE_GRANT indicates the requested scope set was not granted. EXCHANGE codes identify the token exchange. IDENTITY codes identify identity verification. CALENDARS codes identify discovery of the eligible calendar list. An interrupted setup after selection needs a local state check before resuming.
+
 ## Release checklist
 
 - Keep the existing private app running until the maintenance window. Review the proposed permissions and direct Google sharing first. Never put operator key or refresh-token volumes into the family app.
@@ -39,9 +43,9 @@ The server treats AW as a standalone word in the event title, including “aw”
 
 ## Local image evidence
 
-App and operator runtime code was packaged from commit `4334c344b8775d3ee93143ced7d567dd5502be9c`. The helper checks both local image digests and their source revision. Both images reuse earlier pinned local layers and replace the Python Home package. The app package, backend and built frontend were compared with the worktree, allowing for text line endings.
+The private operator uses commit `061a73d0025d797896430d59a6f689ab296bbd6d`. The app was packaged from commit `4334c344b8775d3ee93143ced7d567dd5502be9c`. The helper checks both local image digests and their source revision. Both images reuse earlier pinned local layers and replace the Python Home package. The app package, backend and built frontend were compared with the worktree, allowing for text line endings.
 
 - App and ingress candidate `home-family-calendar-candidate@sha256:cdf69df4c3ab9a34879144d1fa9c02638083c4d8373ede8f5df146a7aefbb688`
-- Private operator candidate `home-google-operator@sha256:87289081fce755bb4fcd2ec75f115f4dfd6ce51b2b5460b1f80a55f309729018`
+- Private operator candidate `home-google-operator@sha256:a325631c0ebf0cede3d93b5f09a9a149fc499974b41c183f382a818856d2c993`
 
 Treat the older connection guides and candidate images as historical references. This release uses one calendar and a two-group review.

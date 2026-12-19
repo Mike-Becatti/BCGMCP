@@ -12,7 +12,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Invoke-GoogleSharing.ps1')
-$releaseOperator = 'home-google-operator@sha256:87289081fce755bb4fcd2ec75f115f4dfd6ce51b2b5460b1f80a55f309729018'
+$releaseOperator = 'home-google-operator@sha256:a325631c0ebf0cede3d93b5f09a9a149fc499974b41c183f382a818856d2c993'
 $releaseApp = 'home-family-calendar-candidate@sha256:cdf69df4c3ab9a34879144d1fa9c02638083c4d8373ede8f5df146a7aefbb688'
 $engine = (Get-Command docker.exe -CommandType Application).Source
 $services = Get-GoogleFamilyInventory -Executable $engine
@@ -23,7 +23,12 @@ $null = Assert-GoogleFamilyBindings -Roles $services -Policy $currentPolicy
 foreach ($ref in $releaseApp,$releaseOperator) {
     $revision = Get-GoogleDockerMetadata -Executable $engine -Arguments @(
         'image','inspect','--format','{{index .Config.Labels "org.opencontainers.image.revision"}}',$ref)
-    if ($revision.Trim() -cne '4334c344b8775d3ee93143ced7d567dd5502be9c') { throw 'Local calendar release image mismatch.' }
+    $expectedRevision = if ($ref -ceq $releaseOperator) {
+        '061a73d0025d797896430d59a6f689ab296bbd6d'
+    } else {
+        '4334c344b8775d3ee93143ced7d567dd5502be9c'
+    }
+    if ($revision.Trim() -cne $expectedRevision) { throw 'Local calendar release image mismatch.' }
 }
 Write-Host 'Home policy and both local calendar images verified.'
 if (-not $RunSetup) {
