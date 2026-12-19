@@ -19,7 +19,7 @@ export function errorMessage(detail: unknown, status: number): string {
   return status === 401 ? 'Your session ended. Sign in again.' : status === 403 ? 'This action is not available to your account.' : `Request failed (${status}). Please check your connection.`;
 }
 
-export async function api<T>(path: string, init?: RequestInit): Promise<T> {
+export async function api<T>(path: string, init?: RequestInit, onHeaders?: (headers: Headers) => void): Promise<T> {
   const response = await fetch(path, { credentials: 'same-origin', ...init });
   if (!response.ok) {
     const payload = await response.json().catch(() => ({}));
@@ -27,6 +27,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
     if (response.status === 401 && path !== '/api/me' && !path.startsWith('/api/auth/')) window.dispatchEvent(new Event('home-session-expired'));
     throw new ApiError(errorMessage(body.detail, response.status), response.status, typeof body.outcome === 'string' ? body.outcome : undefined);
   }
+  onHeaders?.(response.headers);
   return response.json() as Promise<T>;
 }
 

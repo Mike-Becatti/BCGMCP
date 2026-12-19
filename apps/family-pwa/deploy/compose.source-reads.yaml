@@ -6,6 +6,7 @@ services:
     image: "${HOME_PWA_SOURCE_APP_IMAGE:?set the reviewed immutable source app image}"
     environment:
       HOME_MCP_GOOGLE_READS: read-only
+      HOME_PWA_MODEL_REQUEST_LIMIT: "30"
       HOME_MCP_SOURCE_READ_SPEC_FILE: /source-read/specs.json
       HOME_MCP_MOUNTED_SECRET_ROOT: /source-read/access
     volumes:

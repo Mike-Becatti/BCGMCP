@@ -12,7 +12,6 @@ after(async () => { await server.close(); });
 const { api, ApiError, errorMessage, receiptText, reviewExpired, SubmissionGate } = await server.ssrLoadModule('/src/requests.ts');
 const { ChatConfirmation, default: App } = await server.ssrLoadModule('/src/App.tsx');
 const { TaskConfirmation, retryTaskCancellation } = await server.ssrLoadModule('/src/Tasks.tsx');
-const productionCalendarChat = await server.ssrLoadModule('/src/calendarChat.ts');
 const productionReads = await server.ssrLoadModule('/src/sourceReads.ts');
 const productionRequests = await server.ssrLoadModule('/src/requests.ts');
 const { sourceHttp } = await server.ssrLoadModule('/src/sourceHttp.ts');
@@ -173,7 +172,7 @@ function functionSchedule(code, bindings = {}) {
     useEffect(effect, deps) { const index = cursor++, old = slots[index]; if (!old || deps.some((value, i) => !Object.is(value, old.deps[i]))) pending.push({ index, effect, deps }); },
   };
   const exports = {};
-  vm.runInNewContext(code, { exports, AbortController, ...hooks, ...productionCalendarChat, ...productionReads, ...productionDevices, ...productionRequests, sourceHttp, deviceHttp, ...bindings, crypto: globalThis.crypto, Date, window: globalThis.window, React: { createElement: (type, props, ...children) => ({ type, props: { ...props, children } }) } });
+  vm.runInNewContext(code, { exports, AbortController, ...hooks, ...productionReads, ...productionDevices, ...productionRequests, sourceHttp, deviceHttp, ...bindings, crypto: globalThis.crypto, Date, window: globalThis.window, React: { createElement: (type, props, ...children) => ({ type, props: { ...props, children } }) } });
   return { component: exports.component, render(props) { cursor = 0; return exports.component(props); }, flush() { for (const next of pending.splice(0)) { slots[next.index]?.cleanup?.(); slots[next.index] = { deps: next.deps, cleanup: next.effect() }; } }, unmount() { for (const slot of slots) slot?.cleanup?.(); } };
 }
 function nodes(tree) { if (!tree || typeof tree !== 'object') return []; if (Array.isArray(tree)) return tree.flatMap(nodes); return [tree, ...nodes(tree.props?.children)]; }
@@ -386,45 +385,29 @@ test('actual Devices OFF503 is neutral one-read unavailability without logout, p
   } finally { ui.cleanup(); }
 });
 
-test('App answers tomorrow through the signed-in calendar, without posting chat or keeping the agenda after tab changes', async () => {
+test('App sends natural questions and follow-ups to one conversation, clearing private answers on exit', async () => {
   const calls = [];
-  const ui = await syntheticApp(async path => {
+  const ui = await syntheticApp(async (path, init) => {
     if (path === '/api/me') return response(who);
-    calls.push(path);
-    const view = sourceView();
-    view.sources[0].supported_ceilings = ['summary', 'details'];
-    if (path === '/api/source-reads/google/view') return response(view);
-    if (path.includes('kind=week')) return response({
-      schema_version:1, source_id:sid, calendar_timezone:'UTC', read_context:view.read_context, as_of:view.as_of,
-      window:{start:'2001-02-05T00:00:00Z',end:'2001-02-12T00:00:00Z'},page:{state:'complete'},
-      items:[{id:sid,projection:'summary',title:'Synthetic next week',busy:true,span:{kind:'date',start:'2001-02-06',end_exclusive:'2001-02-07'}}]
-    });
-    if (path.startsWith('/api/source-reads/google/')) return response({
-      schema_version:1, source_id:sid, calendar_timezone:'UTC', read_context:view.read_context, as_of:view.as_of,
-      window:{start:'2001-02-04T00:00:00Z',end:'2001-02-05T00:00:00Z'},page:{state:'complete'},
-      items:[{id:sid,projection:'summary',title:'Synthetic practice',busy:true,span:{kind:'date',start:'2001-02-04',end_exclusive:'2001-02-05'}}]
-    });
-    throw new Error('Unexpected endpoint');
+    assert.equal(path, '/api/chat');
+    calls.push(JSON.parse(init.body));
+    return {...response({conversation_id: sid, message: 'Synthetic schedule ' + calls.length, pending_action:null}),
+            headers: {get: name => name === 'X-Home-Calendar' ? '1' : null}};
   });
   try {
     ui.app.render(); ui.app.flush(); await ticks();
-    let tree = ui.app.render();
-    find(tree, 'textarea').props.onChange({target:{value:'what do i have tomorrow'}});
-    await find(ui.app.render(),'form').props.onSubmit({preventDefault() {}});
-    tree = ui.app.render();
-    assert.deepEqual(calls,['/api/source-reads/google/view','/api/source-reads/google/'+sid+'/calendar?chosen_date=2001-02-04&kind=day&ceiling=summary']);
-    assert.match(content(tree),/Synthetic practice/);
-    for (const value of ['What does next week look like?', 'Calendar']) {
-      find(tree, 'textarea').props.onChange({target:{value}});
+    for (const value of ['What does next week look like?', 'Calendar', 'Could we squeeze in lunch after that?']) {
+      find(ui.app.render(), 'textarea').props.onChange({target:{value}});
       await find(ui.app.render(),'form').props.onSubmit({preventDefault() {}});
-      tree = ui.app.render();
-      assert.match(content(tree), /Synthetic next week/);
-      assert.doesNotMatch(content(tree), /Synthetic practice/);
-      assert.deepEqual(calls.slice(-2),['/api/source-reads/google/view','/api/source-reads/google/'+sid+'/calendar?chosen_date=2001-02-10&kind=week&ceiling=summary']);
+      const tree = ui.app.render();
+      assert.ok(content(tree).includes('Synthetic schedule ' + calls.length));
+      assert.ok(!content(tree).includes('Synthetic schedule ' + (calls.length - 1)));
+      assert.equal(calls.at(-1).message, value);
+      assert.equal(calls.at(-1).conversation_id, calls.length === 1 ? null : sid);
     }
-    assert.equal(calls.length,6);
-    button(tree,'Calendar').props.onClick();
+    assert.equal(calls.length, 3);
+    button(ui.app.render(),'Calendar').props.onClick();
     button(ui.app.render(),'Chat').props.onClick();
-    assert.doesNotMatch(content(ui.app.render()),/Synthetic practice|Synthetic next week/);
+    assert.doesNotMatch(content(ui.app.render()),/Synthetic schedule|squeeze in lunch/);
   } finally {ui.cleanup();}
 });

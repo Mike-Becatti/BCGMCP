@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from datetime import date
 import os
+import time
 from pathlib import Path
 from typing import Any, AsyncIterator, Literal
 from uuid import UUID
@@ -21,7 +22,8 @@ from .chat import (
     ToolExecutionFailed,
     ToolOutcomeAmbiguous,
 )
-from .calendar_chat import calendar_period, schedule_summary
+from .calendar_chat import ask_calendar
+from .source_reads import _identity
 from .config import Settings
 from .database import Database
 from .mcp import McpError, StdioMcpClient
@@ -117,6 +119,7 @@ def create_app(
             max_input_bytes=settings.model_max_input_bytes,
             timeout_seconds=settings.model_timeout_seconds,
             request_limit=settings.model_request_limit,
+            usage_path=settings.data_directory / "chat-usage.sqlite3",
         )
 
     @asynccontextmanager
@@ -133,8 +136,8 @@ def create_app(
     app.state.mcp = mcp
     app.state.model = model
     active_chats = 0
-    # Compatibility for open tabs. Retain only a range, never calendar contents.
-    calendar_ranges: dict[tuple[str, str], str] = {}
+    # Only questions and query plans, scoped to one authenticated session.
+    calendar_turns: dict[tuple, tuple[float, list]] = {}
 
     @asynccontextmanager
     async def chat_slot():
@@ -321,21 +324,32 @@ def create_app(
             require_chat_enabled()
             conversation = body.conversation_id
             if settings.google_reads == "read-only":
-                key = (actor.subject_id, conversation or "")
-                period = calendar_period(body.message, calendar_ranges.get(key))
-                if period is not None:
-                    if conversation is not None:
-                        database.require_conversation(conversation, actor.subject_id)
-                    message = await schedule_summary(SourceReads(settings, security, mcp),
-                                                     security_request(request), actor, period)
+                if conversation is not None:
+                    database.require_conversation(conversation, actor.subject_id)
+                identity = _identity(actor)
+                if identity is None:
+                    raise HTTPException(401, "Application session is required.")
+                key = (identity, conversation)
+                for stale, (expires, _) in list(calendar_turns.items()):
+                    if expires <= time.monotonic():
+                        calendar_turns.pop(stale, None)
+                previous = calendar_turns.get(key, (0, []))[1]
+                answer = await ask_calendar(SourceReads(settings, security, mcp),
+                                            security_request(request), actor, model, body.message, previous)
+                if _identity(current_actor(request)) != identity:
+                    raise HTTPException(401, "Application session changed or expired.")
+                calendar_turns.pop(key, None)
+                if answer is not None:
+                    message, turns = answer
                     if conversation is None:
                         conversation = database.create_conversation(actor.subject_id, "Home")
-                    if len(calendar_ranges) >= 128:
-                        calendar_ranges.pop(next(iter(calendar_ranges)))
-                    calendar_ranges[actor.subject_id, conversation] = period
+                    if len(calendar_turns) >= 128:
+                        calendar_turns.pop(next(iter(calendar_turns)))
+                    if turns:
+                        calendar_turns[identity, conversation] = (time.monotonic() + 900, turns)
                     response.headers["Cache-Control"] = "no-store"
+                    response.headers["X-Home-Calendar"] = "1"
                     return ActionResponse(conversation_id=conversation, message=message)
-                calendar_ranges.pop(key, None)
             result = await chat_service().send(actor, body.conversation_id, body.message.strip())
         return ActionResponse(**result.__dict__)
 

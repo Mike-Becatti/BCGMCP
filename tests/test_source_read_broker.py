@@ -350,6 +350,9 @@ class GoogleReadBrokerTests(unittest.TestCase):
                         raw = self.broker.read_calendar(self.context, self.spec.binding.source_id,
                             chosen_date=date(2026,1,3), kind=kind, maximum_projection=ceiling)
                         items = json.loads(raw)['items']
+                        if ceiling is Projection.SUMMARY:
+                            self.assertEqual([i['title'] for i in items if i.get('ordinary')],
+                                             ['Away game', 'Renamed practice'])
                         self.assertFalse(self.wire.pages)
                         if person.principal_id in parents:
                             self.assertEqual(len(items),len(protected)+2)

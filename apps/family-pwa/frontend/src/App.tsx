@@ -3,7 +3,6 @@ import Tasks, { HumanReview, Review } from './Tasks';
 import { ActionStatus, api, ApiError, receiptText, reviewExpired, SubmissionGate } from './requests';
 import CalendarWorkspace from './CalendarWorkspace';
 import { sourceHttp } from './sourceHttp';
-import { scheduleQuestion, scheduleAnswer } from './calendarChat';
 import DevicesWorkspace from './DevicesWorkspace';
 import { deviceHttp } from './deviceHttp';
 
@@ -105,7 +104,7 @@ export default function App() {
   const [now, setNow] = useState(Date.now());
   const sent = useRef(new SubmissionGate());
   const bottom = useRef<HTMLDivElement>(null);
-  const calendarRequest = useRef<AbortController | null>(null);
+  const chatRequest = useRef<AbortController | null>(null);
   const chatHeading = useRef<HTMLHeadingElement>(null);
   const anyBusy = busy || taskBusy.todoist || taskBusy.trello;
   const epoch = useRef(0);
@@ -125,7 +124,7 @@ export default function App() {
   useEffect(() => { void checkSession(); }, []);
   function clearPrivateState() {
     // Invalidate async work synchronously, before React renders/unmounts children.
-    calendarRequest.current?.abort();
+    chatRequest.current?.abort();
     epoch.current++; setSessionEpoch(epoch.current);
     setIdentity(null); setMessages([]); setDraft(''); setConversationId(null); setPending(null);
     setSubmitted(false); setCancellationRequested(false); setActionStatus(null); sent.current = new SubmissionGate();
@@ -136,7 +135,7 @@ export default function App() {
   useEffect(() => {
     const ended = () => sessionEnded();
     window.addEventListener('home-session-expired', ended);
-    return () => { calendarRequest.current?.abort(); epoch.current++; window.removeEventListener('home-session-expired', ended); };
+    return () => { chatRequest.current?.abort(); epoch.current++; window.removeEventListener('home-session-expired', ended); };
   }, []);
   useEffect(() => {
     if (!pending && !challenge) return;
@@ -158,40 +157,22 @@ export default function App() {
     setBusy(true);
     setMessages((current) => [...current.filter(m => !m.calendar), { id: crypto.randomUUID(), role: "user", content }]);
     try {
-      const previous = [...messages].reverse().find(message => message.role === 'user');
-      const period = scheduleQuestion(content, previous?.content);
-      if (period) {
-        // Keep schedule answers in this view only, out of the model and conversation history.
-        const controller = new AbortController();
-        calendarRequest.current = controller;
-        try {
-          const answer = await scheduleAnswer(period, sourceHttp, controller.signal);
-          if (controller.signal.aborted || epoch.current !== started) return;
-          setDraft(current => current.trim() === content ? '' : current);
-          setMessages(current => [...current.filter(m => !m.calendar), {
-            id: crypto.randomUUID(), role: 'assistant', content: answer, calendar: true,
-          }]);
-        } catch (error) {
-          if (controller.signal.aborted || epoch.current !== started) return;
-          if (error instanceof ApiError && error.status === 401) sessionEnded();
-          else setError(error instanceof ApiError && error.status === 403
-            ? 'Calendar is unavailable to this account.' : 'I couldn’t read your calendar. Open Calendar to check the connection.');
-        } finally {
-          if (calendarRequest.current === controller) calendarRequest.current = null;
-        }
-        return;
-      }
+      const controller = new AbortController();
+      chatRequest.current = controller;
+      let calendar = false;
       const result = await api<ChatResponse>("/api/chat", {
         method: "POST",
         headers: requestHeaders(true),
+        signal: controller.signal,
         body: JSON.stringify({ conversation_id: conversationId, message: content })
-      });
+      }, headers => { calendar = headers?.get("X-Home-Calendar") === "1"; });
+      if (controller.signal.aborted) return;
       if (epoch.current !== started) return;
       setConversationId(result.conversation_id);
       setDraft(current => current.trim() === content ? '' : current);
       setMessages((current) => [
-        ...current,
-        { id: crypto.randomUUID(), role: "assistant", content: result.message }
+        ...current.map((item, i) => calendar && i === current.length - 1 ? { ...item, calendar } : item),
+        { id: crypto.randomUUID(), role: "assistant", content: result.message, calendar }
       ]);
       setPending(result.pending_action);
       setSubmitted(result.pending_action ? sent.current.has(result.pending_action.id) : false); setCancellationRequested(Boolean(result.pending_action?.cancellation_requested)); setActionStatus(result.action_status || null);
@@ -199,7 +180,7 @@ export default function App() {
       if (epoch.current !== started) return;
       setError(`${(caught as Error).message} No automatic retry was made.${!(caught instanceof ApiError) || caught.status >= 500 || caught.outcome === 'ambiguous' ? ' Your message may have been received. Check the conversation before sending it again.' : ''}`);
     } finally {
-      if (epoch.current === started) setBusy(false);
+      if (epoch.current === started) { chatRequest.current = null; setBusy(false); }
     }
   }
 
@@ -381,7 +362,7 @@ export default function App() {
         </span><button className="sign-out" onClick={logout} disabled={anyBusy}>Sign out</button></div>
       </header>
 
-      <nav className="home-tabs" aria-label="Home sections">{([['chat', 'Chat'], ['todoist', 'My routines'], ['trello', 'Home board'], ['calendar', 'Calendar'], ['devices', 'Devices']] as const).map(([id, label]) => <button key={id} aria-current={screen === id ? 'page' : undefined} disabled={anyBusy} onClick={() => { if (id !== "chat") { calendarRequest.current?.abort(); setMessages(current => current.filter(m => !m.calendar)); } setScreen(id); if (id === 'todoist' || id === 'trello') setVisited(current => current.includes(id) ? current : [...current, id]); }}>{label}</button>)}</nav>
+      <nav className="home-tabs" aria-label="Home sections">{([['chat', 'Chat'], ['todoist', 'My routines'], ['trello', 'Home board'], ['calendar', 'Calendar'], ['devices', 'Devices']] as const).map(([id, label]) => <button key={id} aria-current={screen === id ? 'page' : undefined} disabled={anyBusy} onClick={() => { if (id !== "chat") { chatRequest.current?.abort(); setMessages(current => current.filter(m => !m.calendar)); } setScreen(id); if (id === 'todoist' || id === 'trello') setVisited(current => current.includes(id) ? current : [...current, id]); }}>{label}</button>)}</nav>
 
       {screen === 'calendar' && <div className="section-panel"><CalendarWorkspace key={sessionEpoch} requestKey={String(sessionEpoch)} view={sourceHttp.view} read={sourceHttp.read} onReauthenticate={() => { if (epoch.current === sessionEpoch) sessionEnded(); }} /></div>}
       {screen === 'devices' && <div className="section-panel"><DevicesWorkspace key={sessionEpoch} requestKey={String(sessionEpoch)} view={deviceHttp.view} read={deviceHttp.read} onReauthenticate={() => { if (epoch.current === sessionEpoch && currentDeviceEntry && deviceEntry.current === currentDeviceEntry) sessionEnded(); }} /></div>}

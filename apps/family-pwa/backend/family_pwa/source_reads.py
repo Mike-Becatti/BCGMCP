@@ -256,10 +256,19 @@ class CalendarRead(Closed):
     page: CompletePage
 
 
-def _prepare(reply, *, source_id: str | None, ceiling: str | None) -> bytes | None:
+class BrokerSummary(SummaryItem):
+    # Only the trusted broker can attest to both series and instance privacy.
+    ordinary: bool = False
+
+
+class BrokerCalendar(CalendarRead):
+    items: list[Annotated[BusyItem | BrokerSummary | DetailsItem, Field(discriminator="projection")]] = Field(max_length=2000)
+
+
+def _prepare(reply, *, source_id: str | None, ceiling: str | None, for_chat=False) -> bytes | None:
     """Validation errors never cross this frame with rejected reply references."""
     try:
-        value = SourceView.model_validate(reply) if ceiling is None else CalendarRead.model_validate(reply)
+        value = SourceView.model_validate(reply) if ceiling is None else BrokerCalendar.model_validate(reply)
         if ceiling is None:
             if source_id is not None and any(item.id != source_id for item in value.sources):
                 return None
@@ -268,6 +277,9 @@ def _prepare(reply, *, source_id: str | None, ceiling: str | None) -> bytes | No
             if (value.source_id != source_id or len({item.id for item in value.items}) != len(value.items)
                     or any(levels.index(item.projection) > levels.index(ceiling) for item in value.items)):
                 return None
+        if ceiling is not None and not for_chat:
+            # Preserve the public Calendar API and omit internal classification.
+            value = CalendarRead.model_validate(value.model_dump(exclude={"items": {"__all__": {"ordinary"}}}))
         # Chunked encoding bounds retained bytes before joining; no ToolResult/text duplication.
         chunks, size = [], 0
         for chunk in json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":")).iterencode(value.model_dump()):
@@ -346,7 +358,7 @@ class SourceReads:
         return Response(content=prepared, media_type='application/json', headers={'Cache-Control':'no-store'})
 
     async def read(self, request, *, source_id: str | None = None, chosen_date: str | None = None,
-                   kind: str | None = None, ceiling: str | None = None, expected_actor=None) -> Response:
+                   kind: str | None = None, ceiling: str | None = None, expected_actor=None, for_chat=False) -> Response:
         actor = _authenticate(self.gateway, request)
         if actor is _AUTH_UNAVAILABLE:
             raise HTTPException(503, "Application session could not be checked.", headers={"Cache-Control":"no-store"})
@@ -365,7 +377,7 @@ class SourceReads:
         error_kind, prepared = "unavailable", None
         try:
             reply = await self.mcp.source_read_request(method, arguments, actor.context_envelope)
-            prepared = _prepare(reply, source_id=source_id, ceiling=ceiling)
+            prepared = _prepare(reply, source_id=source_id, ceiling=ceiling, for_chat=for_chat)
             del reply
         except SourceReadRpcError as error:
             error_kind = error.kind
