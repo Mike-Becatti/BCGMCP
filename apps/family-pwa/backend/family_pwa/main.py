@@ -48,6 +48,39 @@ class HomeStaticFiles(StaticFiles):
         return response
 
 
+class OwnerEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    event_id: str = Field(pattern=r"^[a-f0-9-]{36}$")
+    version: str = Field(pattern=r"^[a-f0-9]{64}$")
+    title: str = Field(max_length=65536)
+    start: str = Field(max_length=64)
+    end: str = Field(max_length=64)
+    all_day: bool
+    recurring: bool
+
+
+class OwnerDay(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    events: list[OwnerEntry] = Field(max_length=2000)
+    timezone: str = Field(min_length=1, max_length=128)
+
+
+class SharedEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    calendar: str = Field(max_length=256)
+    title: str = Field(max_length=65536)
+    start: str = Field(max_length=64)
+    end: str = Field(max_length=64)
+    timezone: str = Field(min_length=1, max_length=128)
+    all_day: bool
+    mine: bool
+
+
+class SharedDay(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    events: list[SharedEntry] = Field(max_length=6000)
+
+
 class ChatRequest(BaseModel):
     conversation_id: str | None = None
     message: str = Field(min_length=1, max_length=8_000)
@@ -204,10 +237,20 @@ def create_app(
             raise HTTPException(status_code=403, detail='This deployment permits routine reads only.')
         return TaskActions(database, mcp, security)
 
+    def icloud_enabled():
+        return (settings.mode == "chat" and settings.tool_access == "canonical"
+                and getattr(security, "icloud_enabled", lambda: False)() is True)
+
+    def can_manage_icloud(actor):
+        return (settings.mode == "chat" and settings.tool_access == "canonical"
+                and getattr(security, "can_manage_icloud", lambda _: False)(actor) is True)
+
     def identity_response(actor: Actor) -> dict[str, Any]:
         return {
             "login": actor.login, "display_name": actor.display_name, "role": actor.role,
-            "capabilities": {"chat": settings.mode != "login-only", "tools": settings.mode != "login-only"},
+            "capabilities": {"chat": settings.mode != "login-only", "tools": settings.mode != "login-only",
+                             **({"icloud_shared": True} if icloud_enabled() else {}),
+                             **({"icloud": True} if can_manage_icloud(actor) else {})},
         }
 
     @app.exception_handler(KeyError)
@@ -335,7 +378,8 @@ def create_app(
                         calendar_turns.pop(stale, None)
                 previous = calendar_turns.get(key, (0, []))[1]
                 answer = await ask_calendar(SourceReads(settings, security, mcp),
-                                            security_request(request), actor, model, body.message, previous)
+                                            security_request(request), actor, model, body.message, previous,
+                                            manage_icloud=can_manage_icloud(actor))
                 if _identity(current_actor(request)) != identity:
                     raise HTTPException(401, "Application session changed or expired.")
                 calendar_turns.pop(key, None)
@@ -370,6 +414,35 @@ def create_app(
         names = [key for key, _ in request.query_params.multi_items()]
         if set(names) - allowed or len(names) != len(set(names)):
             raise HTTPException(422, 'Invalid source read parameters.')
+
+    @app.get("/api/icloud/events", response_model=OwnerDay, dependencies=[Depends(source_cookie)])
+    async def icloud_events(day: date, request: Request, response: Response,
+                            actor: Actor = Depends(current_actor)) -> OwnerDay:
+        if not can_manage_icloud(actor):
+            raise HTTPException(403, "Calendar unavailable.")
+        return await read_icloud(day, request, response, actor, "home_icloud_list_my_events", OwnerDay)
+
+    @app.get("/api/icloud/shared", response_model=SharedDay, dependencies=[Depends(source_cookie)])
+    async def shared_events(day: date, request: Request, response: Response,
+                            actor: Actor = Depends(current_actor)) -> SharedDay:
+        return await read_icloud(day, request, response, actor, "home_icloud_list_shared_events", SharedDay)
+
+    async def read_icloud(day, request, response, actor, tool, schema):
+        source_query(request, {"day"})
+        identity = _identity(actor)
+        if identity is None or not icloud_enabled():
+            raise HTTPException(403, "Calendar unavailable.")
+        result = await mcp.call_tool(tool, {"date": day.isoformat()}, actor.context_envelope)
+        if _identity(current_actor(request)) != identity:
+            raise HTTPException(401, "Application session changed or expired.")
+        if result.get("isError") is not False:
+            raise HTTPException(403, "Calendar unavailable.")
+        try:
+            agenda = schema.model_validate(result["structuredContent"])
+        except Exception:
+            raise HTTPException(503, "Calendar response unavailable.") from None
+        response.headers["Cache-Control"] = "no-store"
+        return agenda
 
     @app.get('/api/source-reads/google/view', response_model=SourceView, dependencies=[Depends(source_cookie)])
     async def source_view(request: Request, source_id: UUID | None = None) -> Response:

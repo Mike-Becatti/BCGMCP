@@ -1,6 +1,7 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import Tasks, { HumanReview, Review } from './Tasks';
 import { ActionStatus, api, ApiError, receiptText, reviewExpired, SubmissionGate } from './requests';
+import ICloudEvents from './ICloudEvents';
 import CalendarWorkspace from './CalendarWorkspace';
 import { sourceHttp } from './sourceHttp';
 import DevicesWorkspace from './DevicesWorkspace';
@@ -10,7 +11,7 @@ type Identity = {
   login: string;
   display_name: string;
   role: string;
-  capabilities?: { chat: boolean; tools: boolean };
+  capabilities?: { chat: boolean; tools: boolean; icloud?: boolean; icloud_shared?: boolean };
 };
 
 type ChatMessage = {
@@ -106,7 +107,8 @@ export default function App() {
   const bottom = useRef<HTMLDivElement>(null);
   const chatRequest = useRef<AbortController | null>(null);
   const chatHeading = useRef<HTMLHeadingElement>(null);
-  const anyBusy = busy || taskBusy.todoist || taskBusy.trello;
+  const [calendarBusy, setCalendarBusy] = useState(false);
+  const anyBusy = busy || calendarBusy || taskBusy.todoist || taskBusy.trello;
   const epoch = useRef(0);
   const [sessionEpoch, setSessionEpoch] = useState(0);
   const deviceEntry = useRef<object | null>(null);
@@ -128,7 +130,7 @@ export default function App() {
     epoch.current++; setSessionEpoch(epoch.current);
     setIdentity(null); setMessages([]); setDraft(''); setConversationId(null); setPending(null);
     setSubmitted(false); setCancellationRequested(false); setActionStatus(null); sent.current = new SubmissionGate();
-    setVisited([]); setTaskBusy({ todoist: false, trello: false }); setTaskUnfinished({ todoist: false, trello: false }); setScreen('chat'); setChallenge(null); setCode('');
+    setCalendarBusy(false); setVisited([]); setTaskBusy({ todoist: false, trello: false }); setTaskUnfinished({ todoist: false, trello: false }); setScreen('chat'); setChallenge(null); setCode('');
     setEmail(''); setBusy(false); setAuthChecking(false); setAuthCheckFailed(false);
   }
   function sessionEnded() { clearPrivateState(); setError('Your session ended. Sign in again. A previous action’s result cannot be verified in a new session; do not assume it failed or repeat it.'); }
@@ -364,7 +366,7 @@ export default function App() {
 
       <nav className="home-tabs" aria-label="Home sections">{([['chat', 'Chat'], ['todoist', 'My routines'], ['trello', 'Home board'], ['calendar', 'Calendar'], ['devices', 'Devices']] as const).map(([id, label]) => <button key={id} aria-current={screen === id ? 'page' : undefined} disabled={anyBusy} onClick={() => { if (id !== "chat") { chatRequest.current?.abort(); setMessages(current => current.filter(m => !m.calendar)); } setScreen(id); if (id === 'todoist' || id === 'trello') setVisited(current => current.includes(id) ? current : [...current, id]); }}>{label}</button>)}</nav>
 
-      {screen === 'calendar' && <div className="section-panel"><CalendarWorkspace key={sessionEpoch} requestKey={String(sessionEpoch)} view={sourceHttp.view} read={sourceHttp.read} onReauthenticate={() => { if (epoch.current === sessionEpoch) sessionEnded(); }} /></div>}
+      {screen === 'calendar' && <div className="section-panel">{identity.capabilities?.icloud_shared && <ICloudEvents key={"icloud-" + sessionEpoch} manage={Boolean(identity.capabilities.icloud)} now={now} headers={requestHeaders} onBusy={setCalendarBusy} />}<CalendarWorkspace key={sessionEpoch} requestKey={String(sessionEpoch)} view={sourceHttp.view} read={sourceHttp.read} onReauthenticate={() => { if (epoch.current === sessionEpoch) sessionEnded(); }} /></div>}
       {screen === 'devices' && <div className="section-panel"><DevicesWorkspace key={sessionEpoch} requestKey={String(sessionEpoch)} view={deviceHttp.view} read={deviceHttp.read} onReauthenticate={() => { if (epoch.current === sessionEpoch && currentDeviceEntry && deviceEntry.current === currentDeviceEntry) sessionEnded(); }} /></div>}
 
       {visited.map(connector => <div className="section-panel" key={connector} hidden={screen !== connector}><Tasks connector={connector} api={api} headers={requestHeaders} onBusyChange={connector === 'todoist' ? reportTodoistBusy : reportTrelloBusy} onUnfinishedChange={connector === 'todoist' ? reportTodoistUnfinished : reportTrelloUnfinished} /></div>)}

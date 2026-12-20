@@ -94,7 +94,7 @@ def context(view, previous, question):
             "previous": previous, "question": question}
 
 
-async def ask_calendar(reader, request, actor, model, message, previous):
+async def ask_calendar(reader, request, actor, model, message, previous, *, manage_icloud=False):
     # No calendar content is ever included in planning or in the task model's history.
     shortcut = calendar_period(message, previous[-1].get("period") if previous else None)
     interpret = getattr(model, "calendar_text", None)
@@ -151,6 +151,9 @@ async def ask_calendar(reader, request, actor, model, message, previous):
         interpret = None
     history = [*previous[-2:], {"question": safe_question[:800], "plan": plan.model_dump(), "period": shortcut}]
     if plan.mode == "write":
+        if manage_icloud:
+            return ("Open Calendar in Home to manage your shared iCloud events. "
+                    "Use Google Calendar for Google events."), []
         return "I can check your schedule here. To change an event, use Google Calendar.", []
     if plan.mode == "clarify":
         return "Which day or event do you mean?", history

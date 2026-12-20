@@ -21,6 +21,7 @@ from .runtime import (
 from .security import Action, AuthorizedToolCall, RequestContext, ResourceRef, StartupProfile
 from .security.person_labels import PersonLabelDirectory
 from .tool_errors import RpcError, ToolError
+from .icloud_broker import LIST as ICLOUD_LIST, OPERATIONS as ICLOUD_OPERATIONS, SHARED as ICLOUD_SHARED
 from .task_rpc import TASK_RPC_SCHEMAS, validate_rpc_identifiers
 from .source_read_rpc_schema import (SOURCE_READ_METHODS, SourceReadRpcSchemaError,
     make_source_rpc_encoder, parse_source_read_arguments, encode_source_rpc_error,
@@ -371,6 +372,13 @@ def _secure_task_rpc(runtime: ServerRuntime, method: str, params: Any) -> dict[s
         validate_rpc_identifiers(validated)
     except ValueError as exc:
         raise RpcError(-32602, str(exc)) from exc
+    if method == "home/proposals/create" and validated.get("tool_name") in ICLOUD_OPERATIONS:
+        if runtime.icloud_broker is None or validated["tool_name"] == ICLOUD_LIST:
+            raise RpcError(-32602, "Calendar request unavailable.")
+        try:
+            return runtime.icloud_broker.propose(context, validated)
+        except Exception:
+            raise RpcError(-32602, "Calendar change unavailable. Refresh your calendar.") from None
     if runtime.task_broker is None:
         raise RpcError(-32603, "Task broker is unavailable.")
     try:
@@ -395,7 +403,16 @@ def _secure_tools_list(runtime: ServerRuntime, params: Any) -> list[dict[str, An
         if not binding.model_visible:
             continue
         _require_binding_descriptor(binding)
-        if (getattr(binding.descriptor, "requires_prepared_mutation", False)
+        if name == ICLOUD_SHARED:
+            try:
+                if runtime.icloud_broker and runtime.icloud_broker.shared_sources(context):
+                    tools.append(copy.deepcopy(dict(binding.tool)))
+            except Exception:
+                pass
+            continue
+        if name in ICLOUD_OPERATIONS and runtime.icloud_broker is None:
+            continue
+        if (name == ICLOUD_LIST or getattr(binding.descriptor, "requires_prepared_mutation", False)
             or runtime.task_broker is not None and name in {"todoist_list_daily_routines", "trello_list_home_cards"}):
             try:
                 runtime.security.proposals.authorize_preflight(context, name, {}, now=now)
@@ -447,6 +464,20 @@ def _secure_tool_call(runtime: ServerRuntime, params: Any) -> dict[str, Any]:
     except ValueError as exc:
         raise RpcError(-32602, str(exc)) from exc
 
+    if name == ICLOUD_SHARED or name in ICLOUD_OPERATIONS:
+        if runtime.icloud_broker is None:
+            return _tool_error("Calendar unavailable.")
+        try:
+            if name == ICLOUD_SHARED:
+                return runtime.icloud_broker.shared_events(context, arguments)
+            if name == ICLOUD_LIST:
+                return runtime.icloud_broker.list_events(context, arguments)
+            evidence = _meta_string(params, PROPOSAL_META_KEY, required=False)
+            if not evidence:
+                return _tool_error("This change needs confirmation in Home.")
+            return runtime.icloud_broker.execute(context, name, arguments, evidence)
+        except Exception:
+            return _tool_error("Calendar change or read unverified. Refresh before trying again.")
     if binding.descriptor.action is not Action.VIEW and binding.descriptor.connector_audience in {"todoist", "trello"}:
         if runtime.task_broker is None:
             return _tool_error("Task broker is unavailable; operation was not dispatched.")
