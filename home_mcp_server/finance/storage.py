@@ -10,7 +10,7 @@ from ..integrations.finance.calculation import Line
 from .reconcile import Entry, active_entries
 
 
-MIGRATIONS = ("001_ledger.sql", "002_reviews.sql")
+MIGRATIONS = ("001_ledger.sql", "002_reviews.sql", "003_deferred.sql")
 APPLICATION_ID = 0x42434746
 
 

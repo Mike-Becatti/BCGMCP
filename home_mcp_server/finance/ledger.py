@@ -150,41 +150,44 @@ class Ledger:
 
     def open_period(self, template: PayPeriod, payroll_id: str, *, actor: str, revision: int, now: datetime):
         """Freeze approved allocations. Only the first period accepts opening evidence."""
+        with self._session(write=True) as (db, state):
+            return self._open(db, state, template, payroll_id, actor, revision, now)
+
+    def _open(self, db, state, template, payroll_id, actor, revision, now):
         if (template.expenses or template.currency != self.scope[3] or template.stale
                 or template.as_of >= template.next_payday
                 or template.ambiguous_match or template.incomplete or template.unresolved_expense):
             raise ValueError("invalid_template")
-        with self._session(write=True) as (db, state):
-            self._check(state, revision)
-            entries = load_entries(db, self.household)
-            pay = entries.get(identifier(payroll_id))
-            if (state["stale"] or not pay or pay.kind != "payroll" or pay.posted != template.payday
-                    or pay.amount != template.net_pay):
-                raise ValueError("payroll_unconfirmed")
-            previous = db.execute("""SELECT p.*,s.revision FROM periods p LEFT JOIN statements s
-                                     USING(household,payday) WHERE household=? ORDER BY payday DESC LIMIT 1""",
-                                  (self.household,)).fetchone()
-            start = _day(template.payday)
-            if previous:
-                if (not previous["revision"] or start != previous["next_payday"]
-                        or template.opening_reserves or self._has_adjustments(db)):
-                    raise ValueError("prior_period_unreconciled")
-                carry = db.execute("""SELECT fund,sum(amount) FROM ledger_entries
-                                      WHERE household=? AND payday=? AND kind!='goal'
-                                      GROUP BY fund HAVING sum(amount)>0 ORDER BY fund""",
-                                   (self.household, previous["payday"]))
-                template = replace(template, opening_reserves=tuple(Line(k, v) for k, v in carry))
-            db.execute("INSERT INTO periods VALUES (?,?,?,?,?,?)",
-                       (self.household, start, _day(template.next_payday), payroll_id,
-                        integer(template.adjustments), _utc(now)))
-            db.executemany("INSERT INTO allocations VALUES (?,?,?,?,?)", (
-                (self.household, start, kind, line.key, integer(line.amount))
-                for kind in ("protected", "opening_reserves", "essentials", "allowances")
-                for line in getattr(template, kind)
-            ))
-            period, _ = self._period(db, entries, start, template.as_of)
-            calculate(period)
-            return self._advance(db, state, now, actor, "open", start)
+        self._check(state, revision)
+        entries = load_entries(db, self.household)
+        pay = entries.get(identifier(payroll_id))
+        if (state["stale"] or not pay or pay.kind != "payroll" or pay.posted != template.payday
+                or pay.amount != template.net_pay):
+            raise ValueError("payroll_unconfirmed")
+        previous = db.execute("""SELECT p.*,s.revision FROM periods p LEFT JOIN statements s
+                                 USING(household,payday) WHERE household=? ORDER BY payday DESC LIMIT 1""",
+                              (self.household,)).fetchone()
+        start = _day(template.payday)
+        if previous:
+            if (not previous["revision"] or start != previous["next_payday"]
+                    or template.opening_reserves or self._has_adjustments(db)):
+                raise ValueError("prior_period_unreconciled")
+            carry = db.execute("""SELECT fund,sum(amount) FROM ledger_entries
+                                  WHERE household=? AND payday=? AND kind!='goal'
+                                  GROUP BY fund HAVING sum(amount)>0 ORDER BY fund""",
+                               (self.household, previous["payday"]))
+            template = replace(template, opening_reserves=tuple(Line(k, v) for k, v in carry))
+        db.execute("INSERT INTO periods VALUES (?,?,?,?,?,?)",
+                   (self.household, start, _day(template.next_payday), payroll_id,
+                    integer(template.adjustments), _utc(now)))
+        db.executemany("INSERT INTO allocations VALUES (?,?,?,?,?)", (
+            (self.household, start, kind, line.key, integer(line.amount))
+            for kind in ("protected", "opening_reserves", "essentials", "allowances")
+            for line in getattr(template, kind)
+        ))
+        period, _ = self._period(db, entries, start, template.as_of)
+        calculate(period)
+        return self._advance(db, state, now, actor, "open", start)
 
     def _period(self, db, entries, start, as_of):
         row = db.execute("SELECT * FROM periods WHERE household=? AND payday=?",

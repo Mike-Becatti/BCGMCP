@@ -92,6 +92,39 @@ class ProbeEndpoint:
 
 
 class TransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_private_peer_review_and_approval(self):
+        from home_mcp_server.finance import workflow_contract as flow
+        from .workflow_probe import enable, reference, PENDING
+        with TemporaryDirectory() as tmp:
+            home = Household(tmp)
+            home.start()
+            enable(home)
+            server = mcp_server(home.broker, lambda ctx: ctx.request.scope["actor"],
+                                approval_for_request=lambda ctx: ctx.request.headers.get("x-finance-approval"))
+            endpoint = ProbeEndpoint(None, server=server)
+            peer = FinancePeer(URL, transport=httpx.ASGITransport(app=endpoint))
+            token = home.sign(home.adults[0])
+            endpoint.sessions["Bearer " + token] = token
+            async with endpoint.manager.run():
+                async with endpoint.client(token) as client:
+                    tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+                    self.assertFalse(tools[flow.CONFIRM].annotations.readOnlyHint)
+                    for name in flow.TOOLS:
+                        Draft202012Validator.check_schema(tools[name].inputSchema)
+                        Draft202012Validator.check_schema(tools[name].outputSchema)
+                    plan = (await client.call_tool(flow.PLAN, {})).structuredContent
+                    args = dict(currency="USD", revision=plan["revision"], change=PENDING)
+                    review = (await client.call_tool(flow.PREPARE, args)).structuredContent
+                    ref = reference(review)
+                    denied = await client.call_tool(flow.CONFIRM, ref)
+                    self.assertEqual(json.loads(denied.content[0].text), {"error": "approval_required"})
+                reopened = await peer.call_tool(flow.REVIEW, ref, token)
+                self.assertEqual(reopened["structuredContent"], review)
+                proof = home.approvals.sign(home.adults[0], review["review_sha256"])
+                receipt = await peer.call_tool(flow.CONFIRM, ref, token, approval=proof)
+                self.assertEqual(receipt["structuredContent"]["remainder"], 170000)
+                self.assertEqual(home.ledger.revision, 3)
+
     async def test_real_ledger_over_streamable_http(self):
         with TemporaryDirectory() as tmp:
             home = Household(tmp)

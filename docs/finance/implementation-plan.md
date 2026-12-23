@@ -44,6 +44,9 @@ Expose authorized dashboard, explanation and preview through MCP first. Add the 
 
 ## 6. Complete local workflows
 
+See the [local workflow guide](workflows.md) for the operations, review
+boundaries and cross-client checks.
+
 Deliver paired MCP and PWA support for payday, obligations, pending purchases, transfers, deferrals, goals, history and close. Add parity cases in the same changes. Confirmations modify local state only. Verify denial, replay, concurrency and cross-client continuity.
 
 ## 7. Pilot and retirement decision

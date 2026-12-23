@@ -20,6 +20,10 @@ updates. It has no live transport and adds no MCP tools.
 broker serves the same versioned figures to authorized callers and an optional
 family workspace. Both remain off by default. Human review is pending.
 
+**Milestone 6 adds [reviewed local workflows](workflows.md).** The optional
+plan and history view shares MCP operations for payday, obligations, spending,
+deferrals, goals and close. No production grants or live workflows are enabled.
+
 Run the 11 acceptance scenarios and additional checks from the repository root.
 
 ```sh

@@ -13,6 +13,8 @@ from family_pwa.main import create_app
 from family_pwa.security import Actor
 from tests.integrations.finance.test_broker import Household
 from tests.integrations.finance.test_ledger import NOW
+from tests.integrations.finance.workflow_probe import enable, reference, PENDING, DEFER
+from home_mcp_server.finance import workflow_contract as flow
 
 BASE = "/api/finance/"
 CSRF = {"X-Home-PWA-CSRF": "1"}
@@ -33,7 +35,7 @@ def make_app(tmp_path, home, peer, **options):
         home.actor = None
 
     return create_app(settings, security=SimpleNamespace(authenticate=authenticate, logout=logout),
-                      mcp=object(), finance_mcp=peer)
+                      mcp=object(), finance_mcp=peer, finance_approver=getattr(home, "approvals", None))
 
 
 @pytest.fixture
@@ -118,3 +120,115 @@ def test_session_swap_and_untrusted_output(tmp_path, household):
         peer.call_tool = extra
         response = client.get(BASE + "dashboard")
         assert response.status_code == 503 and "private" not in response.text
+
+
+def test_shared_review_cross_client_and_replay(tmp_path, household):
+    home = household
+    enable(home)
+    with TestClient(make_app(tmp_path, home, home.broker)) as client:
+        def post(route, data):
+            response = client.post(BASE + route, json=data, headers=CSRF)
+            assert response.status_code == 200, (route, response.text)
+            assert "no-store" in response.headers["cache-control"]
+            return response.json()
+
+        def mcp(name, args, **options):
+            result = asyncio.run(home.broker.call_tool(name, args, home.sign(home.actor), **options))
+            return result["structuredContent"]
+
+        assert flow.CONFIRM in client.get("/api/me").json()["capabilities"]["finance_tools"]
+        assert post("plan", {}) == mcp(flow.PLAN, {})
+        args = dict(revision=2, currency="USD", change=PENDING)
+        review = mcp(flow.PREPARE, args)
+        ref = reference(review)
+        home.actor = replace(home.actor, session_id=uuid4())
+        assert post("review", ref) == review
+        body = dict(ref, review_sha256=review["review_sha256"])
+        assert client.post(BASE + "confirm", json=body).status_code == 403
+        assert client.post(BASE + "confirm", json=dict(ref, review_sha256="a"*64), headers=CSRF).status_code == 403
+        actor = home.actor
+        home.actor = home.adults[1]
+        assert client.post(BASE + "confirm", json=body, headers=CSRF).status_code == 403
+        home.actor = actor
+        assert home.ledger.revision == 2
+        receipt = post("confirm", body)
+        assert receipt == post("confirm", body) == mcp(flow.RECEIPT, ref)
+        assert receipt["remainder"] == 170000
+        review = post("prepare", dict(args, revision=3, change=DEFER))
+        proof = home.approvals.sign(home.actor, review["review_sha256"])
+        ref = reference(review)
+        assert mcp(flow.CONFIRM, ref, approval=proof) == post("receipt", ref)
+        assert post("plan", {}) == mcp(flow.PLAN, {})
+        assert home.ledger.revision == 4
+        ref = reference(post("prepare", dict(args, revision=4, change=DEFER)))
+        assert post("cancel", ref)["status"] == "cancelled"
+        assert home.ledger.revision == 4
+
+
+def test_closed_workflow_requests_and_read_only_grants(tmp_path, household):
+    home = household
+    with TestClient(make_app(tmp_path, home, home.broker)) as client:
+        assert client.post(BASE + "plan", json={}, headers=CSRF).status_code == 403
+        enable(home)
+    with TestClient(make_app(tmp_path, home, home.broker)) as client:
+        for change in (dict(PENDING, approved=True), dict(PENDING, amount=True), dict(kind="ynab_update"),
+                       dict(PENDING, actor="secret")):
+            response = client.post(BASE + "prepare", headers=CSRF, json=dict(revision=2, currency="USD", change=change))
+            assert response.status_code == 422 and "secret" not in response.text
+        home.rules[:] = [r for r in home.rules if r.operation != flow.CONFIRM]
+        assert flow.CONFIRM not in client.get("/api/me").json()["capabilities"]["finance_tools"]
+
+
+def test_mcp_and_pwa_period_lifecycle(tmp_path, household):
+    from datetime import timedelta
+    from tests.integrations.finance.test_ledger import Batch, REPAIR, NEXT_PAY
+
+    home = household
+    enable(home)
+    with TestClient(make_app(tmp_path, home, home.broker)) as client:
+        def post(path, body):
+            result = client.post(BASE + path, json=body, headers=CSRF)
+            assert result.status_code == 200, (path, result.text)
+            return result.json()
+
+        def direct(tool, args):
+            result = asyncio.run(home.broker.call_tool(tool, args, home.sign(home.actor)))
+            return result["structuredContent"]
+
+        def compare():
+            plan = post("plan", {})
+            assert plan == direct(flow.PLAN, {})
+            return plan
+
+        def apply(change):
+            current = home.ledger.revision
+            review = post("prepare", dict(currency="USD", revision=current, change=change))
+            assert review == direct(flow.REVIEW, reference(review))
+            assert home.ledger.revision == current
+            receipt = post("confirm", dict(reference(review), review_sha256=review["review_sha256"]))
+            assert receipt == direct(flow.RECEIPT, reference(review))
+            assert receipt["revision"] == current + 1
+            return compare()
+
+        apply(dict(kind="set_obligation", key="phone", amount=20000))
+        apply(dict(kind="set_estimate", key="fuel", amount=180000))
+        apply(dict(kind="transfer", source="leisure", target="dining", amount=10000))
+        apply(DEFER)
+        apply(PENDING)
+        posted = replace(REPAIR, key="private", amount=-80000, coverage=())
+        home.ledger.import_batch(Batch(*home.ledger.scope, 2, (posted,), previous=1), now=NOW)
+        purchase = compare()["pending"][0]
+        plan = apply(dict(kind="match_pending", pending_id=purchase["pending_id"],
+                          candidate=purchase["candidates"][0]["candidate"]))
+        assert not plan["pending"]
+        home.now += timedelta(days=5)
+        home.ledger.import_batch(Batch(*home.ledger.scope, 3, (NEXT_PAY,), previous=2), now=home.now)
+        plan = apply(dict(kind="close", goals=[dict(key="trip", amount=170000)]))
+        args = dict(payday=plan["history"][0]["payday"])
+        statement = post("statement", args)
+        assert statement == direct(flow.STATEMENT, args)
+        assert statement["remainder"] == statement["allocated"] == 170000
+        plan = apply(dict(kind="open_period", **plan["payroll"][0], next_payday="2026-05-29",
+                          **plan["template"], adjustments=0, opening_reserves=[]))
+        assert plan["reserves"] and plan["goals"] == [dict(key="trip", amount=170000)]
+        assert not apply(dict(kind="resolve_deferred", item_id=plan["deferred"][0]["item_id"]))["deferred"]

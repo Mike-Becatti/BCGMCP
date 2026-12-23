@@ -11,6 +11,7 @@ from playwright.sync_api import sync_playwright
 from home_mcp_server.finance.broker import mcp_server
 from home_mcp_server.finance.peer import FinancePeer
 from tests.integrations.finance.mcp_probe import ProbeEndpoint, URL
+from tests.integrations.finance.workflow_probe import enable, PENDING
 from test_finance import Household, NOW, make_app
 
 DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
@@ -19,7 +20,10 @@ DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 def check(browser, width, height, folder, output):
     home = Household(folder)
     home.start()
-    endpoint = ProbeEndpoint(None, server=mcp_server(home.broker, lambda ctx: ctx.request.scope["actor"]))
+    enable(home)
+    endpoint = ProbeEndpoint(None, server=mcp_server(
+        home.broker, lambda ctx: ctx.request.scope["actor"],
+        approval_for_request=lambda ctx: ctx.request.headers.get("x-finance-approval")))
     for adult in home.adults:
         token = home.sign(adult)
         endpoint.sessions["Bearer " + token] = token
@@ -68,8 +72,22 @@ def check(browser, width, height, folder, output):
         assert home.ledger.revision == 2
         fits()
         capture("repair-preview")
-        home.pending()
-        page.get_by_role("button", name="Refresh").click()
+        csrf = {"X-Home-PWA-CSRF": "1"}
+        review = client.post("/api/finance/prepare", headers=csrf,
+                             json=dict(currency="USD", revision=2, change=PENDING)).raise_for_status().json()
+        page.get_by_role("button", name="Plan & history").click()
+        panel.get_by_text("Obligations left").wait_for()
+        fits()
+        panel.get_by_text("My reviews and receipts").click()
+        panel.get_by_role("button", name="Review · Pending purchase · #2").click()
+        panel.get_by_text("Confirm local change").wait_for()
+        assert "Towels" in panel.inner_text() and "$170" in panel.inner_text()
+        fits()
+        capture("pending-review")
+        body = {k: review[k] for k in ("revision", "proposal_id", "review_sha256")}
+        receipt = client.post("/api/finance/confirm", headers=csrf, json=body).raise_for_status().json()
+        assert receipt["remainder"] == 170000
+        page.get_by_role("button", name="Today", exact=True).click()
         panel.get_by_text("$170", exact=True).wait_for()
         assert "1 purchase totaling $80" in panel.inner_text()
         fits()
@@ -85,7 +103,7 @@ def check(browser, width, height, folder, output):
         assert "$1,200" not in page.locator("body").inner_text()
         assert not errors, errors
         page.close()
-        print(f"{width} x {height}: repair, preview, pending, stale and logout passed")
+        print(f"{width} x {height}: repair, preview, plan, review, pending, stale and logout passed")
 
 
 if __name__ == "__main__":

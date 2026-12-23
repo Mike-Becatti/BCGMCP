@@ -6,7 +6,8 @@ import { createServer } from 'vite';
 
 const server = await createServer({ server: { middlewareMode: true, hmr: false, ws: false }, appType: 'custom' });
 after(async () => { await server.close(); });
-const { Balance, Spending, milliunits, money } = await server.ssrLoadModule('/src/FinanceWorkspace.tsx');
+const { milliunits, money } = await server.ssrLoadModule('/src/financeMoney.ts');
+const { Balance, Spending } = await server.ssrLoadModule('/src/FinanceWorkspace.tsx');
 
 test('preview amounts retain exact integer milliunits', () => {
   for (const [text, units] of [['100', 100000], ['2.05', 2050], ['0.001', 1], ['9007199254740.991', Number.MAX_SAFE_INTEGER]]) {
@@ -39,4 +40,22 @@ test('review withholds even an old amount and explains multiple flags', () => {
   assert.match(review, /out of date/);
   assert.match(review, /Check the match/);
   assert.match(render(Balance, { status: 'shortfall', remainder: -1000 }), /−\$1.*Shortfall/);
+});
+
+const { parseLines, ReviewDetails } = await server.ssrLoadModule('/src/FinancePlan.tsx');
+
+test('template and goal rows use exact dollars, unique keys and explicit amounts', () => {
+  assert.deepEqual(parseLines('Fuel = 120.01\n\nHouse = 0.005'), [{ key: 'Fuel', amount: 120010 }, { key: 'House', amount: 5 }]);
+  for (const value of ['trip = -10', 'trip = 1\ntrip = 2', 'x', 'a = 8 = 5']) assert.throws(() => parseLines(value));
+});
+
+test('review presents the selected change safely before local confirmation', () => {
+  const renderReview = change => renderToStaticMarkup(React.createElement(ReviewDetails, {
+    review: { change, before: 250000, after: 170000, summary: 'Review', expires_at: '2026-05-10T16:05:00Z' }
+  }));
+  const pending = renderReview({ kind: 'add_pending', label: '<img src=x>', amount: 80000 });
+  assert.doesNotMatch(pending, /<img/);
+  for (const value of ['&lt;img', '$80', '$250', '$170', 'No payment']) assert.ok(pending.includes(value));
+  const split = renderReview({ kind: 'close', goals: [{ key: 'Travel', amount: 80000 }] });
+  assert.match(split, /Travel.*\$80/);
 });

@@ -1,7 +1,9 @@
+import { money, milliunits } from './financeMoney';
 import { useEffect, useRef, useState } from 'react';
 import './finance.css';
+import FinancePlan from './FinancePlan';
 
-type Props = { headers: (post?: boolean) => HeadersInit; onExpired: () => void; canPreview: boolean };
+type Props = { headers: (post?: boolean) => HeadersInit; onExpired: () => void; canPreview: boolean; tools?: string[] };
 type Summary = {
   version: 1; revision: number; currency: 'USD'; status: 'available' | 'shortfall' | 'review'; reasons: string[];
 };
@@ -25,21 +27,6 @@ const reasons: Record<string, string> = {
   ambiguous_match: 'A pending purchase may already have posted. Check the match before spending.',
   unresolved_expense: 'A transaction needs review before the total is reliable.',
 };
-
-export function milliunits(text: string) {
-  const parts = /^(\d{1,13})(?:\.(\d{1,3}))?$/.exec(text.trim());
-  if (!parts) return null;
-  const value = Number(parts[1] + (parts[2] ?? '').padEnd(3, '0'));
-  return Number.isSafeInteger(value) && value > 0 ? value : null;
-}
-
-export function money(value: number | null) {
-  if (value === null) return 'Unconfirmed';
-  const digits = Math.abs(value).toString().padStart(4, '0');
-  const fraction = digits.slice(-3).replace(/0$/, '');
-  return (value < 0 ? '−$' : '$') + Number(digits.slice(0, -3)).toLocaleString('en-US')
-    + (fraction === '00' ? '' : '.' + fraction);
-}
 
 function dayLabel(iso: string) {
   return new Date(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
@@ -100,6 +87,18 @@ export function Balance({ day, why }: Snapshot) {
 }
 
 export default function FinanceWorkspace(props: Props) {
+  const [planning, setPlanning] = useState(false);
+  if (!props.tools?.includes('finance_plan')) return <Today {...props} />;
+  return <>
+    <nav className="fin-switch" aria-label="Finance views">
+      <button type="button" aria-pressed={!planning} onClick={() => setPlanning(false)}>Today</button>
+      <button type="button" aria-pressed={planning} onClick={() => setPlanning(true)}>Plan &amp; history</button>
+    </nav>
+    {planning ? <FinancePlan {...props} tools={props.tools} /> : <Today {...props} />}
+  </>;
+}
+
+function Today(props: Props) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [error, setError] = useState('');
   const [refresh, setRefresh] = useState(0);
@@ -117,7 +116,8 @@ export default function FinanceWorkspace(props: Props) {
     clear();
     if (status === 401) current.current.onExpired();
     else if (status === 409) setError('The figures changed. Refresh to see the latest pay period.');
-    else if (status === 404) setError('There is no open pay period.');
+    else if (status === 404) setError('There is no open pay period.' +
+      (current.current.tools?.includes('finance_plan') ? ' Check Plan & history for a paycheck.' : ''));
     else if (status === 403) setError('Finance access is unavailable for this session.');
     else setError('Couldn’t verify the latest figures. Please refresh.');
   }

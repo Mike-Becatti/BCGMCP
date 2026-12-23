@@ -32,3 +32,15 @@
   .home-tabs.has-finance button { font-size: .84rem; padding: 2px; }
   .fin-card, .fin-balance { padding: 15px; }
 }
+
+.fin-switch { display: flex; gap: 4px; max-width: 640px; margin: auto; padding: 10px 14px 0; }
+.fin-switch button { flex: 1; min-height: 44px; border: 0; border-bottom: 2px solid #d6ddd5; background: transparent; color: #42574b; }
+.fin-switch button[aria-pressed=true] { border-color: #225a43; color: #173f31; font-weight: 650; }
+.fin-plan fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+.fin-plan summary { cursor: pointer; font-weight: 600; line-height: 2.6; }
+.fin-plan fieldset button { margin-top: 10px; width: 100%; background: #eef3ed; }
+.fin-plan fieldset button.fin-confirm, .fin-editor button:last-child { background: #173f31; color: white; }
+.fin-plan label { display: block; margin-top: 10px; }
+.fin-plan textarea, .fin-plan select { display: block; min-height: 46px; margin: 6px 0 10px; padding: 10px; background: white; color: inherit; border: 1px solid #91a599; border-radius: 10px; width: 100%; }
+.fin-plan [role=alert] { background: #f9e8c6; border-radius: 10px; padding: 12px; color: #613e14; margin-bottom: 10px; }
+.fin-plan .fin-card p { margin: 6px 0; }

@@ -22,6 +22,7 @@ from .chat import (
     ToolExecutionFailed,
     ToolOutcomeAmbiguous,
 )
+from home_mcp_server.finance import workflow_contract as flow
 from . import finance
 from .calendar_chat import ask_calendar
 from .source_reads import _identity
@@ -126,6 +127,7 @@ def create_app(
     security: SecurityGateway | None = None,
     mcp: Any = None,
     finance_mcp: Any = None,
+    finance_approver: Any = None,
     model: Any = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
@@ -276,7 +278,7 @@ def create_app(
         return {
             "login": actor.login, "display_name": actor.display_name, "role": actor.role,
             "capabilities": {"chat": settings.mode != "login-only", "tools": settings.mode != "login-only",
-                             **await finance.capabilities(finance_mcp, actor),
+                             **await finance.capabilities(finance_mcp, actor, finance_approver),
                              **({"icloud_shared": True} if icloud_enabled() else {}),
                              **({"icloud": True} if can_manage_icloud(actor) else {})},
         }
@@ -461,6 +463,44 @@ def create_app(
         source_query(request, set())
         return await finance.read(finance_mcp, actor, lambda: current_actor(request), finance.PREVIEW,
                                   body.model_dump())
+
+    async def workflow(request, actor, tool, body):
+        source_query(request, set())
+        args = body.model_dump()
+        proof = None
+        if tool == flow.CONFIRM:
+            if finance_approver is None or _identity(current_actor(request)) != _identity(actor):
+                raise HTTPException(403)
+            proof = finance_approver.sign(actor.request_context, args.pop("review_sha256"))
+        return await finance.read(finance_mcp, actor, lambda: current_actor(request), tool, args, approval=proof)
+
+    @app.post("/api/finance/plan", dependencies=[Depends(source_cookie), Depends(mutation_guard)])
+    async def finance_plan(request: Request, body: flow.Query, actor: Actor = Depends(current_actor)) -> flow.Plan:
+        return await workflow(request, actor, flow.PLAN, body)
+
+    @app.post("/api/finance/statement", dependencies=[Depends(source_cookie), Depends(mutation_guard)])
+    async def finance_statement(request: Request, body: flow.Period, actor: Actor = Depends(current_actor)) -> flow.Statement:
+        return await workflow(request, actor, flow.STATEMENT, body)
+
+    @app.post("/api/finance/prepare", dependencies=[Depends(source_cookie), Depends(mutation_guard)])
+    async def finance_prepare(request: Request, body: flow.Prepare, actor: Actor = Depends(current_actor)) -> flow.Review:
+        return await workflow(request, actor, flow.PREPARE, body)
+
+    @app.post("/api/finance/review", dependencies=[Depends(source_cookie), Depends(mutation_guard)])
+    async def finance_review(request: Request, body: flow.Reference, actor: Actor = Depends(current_actor)) -> flow.Review:
+        return await workflow(request, actor, flow.REVIEW, body)
+
+    @app.post("/api/finance/cancel", dependencies=[Depends(source_cookie), Depends(mutation_guard)])
+    async def finance_cancel(request: Request, body: flow.Reference, actor: Actor = Depends(current_actor)) -> flow.Cancelled:
+        return await workflow(request, actor, flow.CANCEL, body)
+
+    @app.post("/api/finance/confirm", dependencies=[Depends(source_cookie), Depends(mutation_guard)])
+    async def finance_confirm(request: Request, body: flow.Approval, actor: Actor = Depends(current_actor)) -> flow.Receipt:
+        return await workflow(request, actor, flow.CONFIRM, body)
+
+    @app.post("/api/finance/receipt", dependencies=[Depends(source_cookie), Depends(mutation_guard)])
+    async def finance_receipt(request: Request, body: flow.Reference, actor: Actor = Depends(current_actor)) -> flow.Receipt:
+        return await workflow(request, actor, flow.RECEIPT, body)
 
     @app.get("/api/icloud/events", response_model=OwnerDay, dependencies=[Depends(source_cookie)])
     async def icloud_events(day: date, request: Request, response: Response,

@@ -2,8 +2,8 @@
 
 The prototype uses a temporary ledger and synthetic adults. It adds no tools to
 the existing owner or family catalogs. No live YNAB reads, deployments, grants
-or ChatGPT connections are enabled. The write examples from Milestone 2 remain
-test doubles. Pending matching and other changes belong to Milestone 6.
+or ChatGPT connections are enabled. Milestone 6 adds separately enabled
+[reviewed changes](workflows.md). The Milestone 2 examples remain test doubles.
 
 ## Read contract
 
@@ -84,7 +84,8 @@ python -B apps/family-pwa/backend/tests/finance_phone.py "C:/Program Files/Googl
 The script intercepts every page request locally and connects the built app
 through FastAPI, the SDK client, in-process Streamable HTTP and SQLite.
 It checks widths of 320, 390 and 430 CSS pixels and saves `repair-preview.png`
-and `stale-review.png` in the optional output directory.
+and `stale-review.png` in the optional output directory. With the synthetic
+workflow grants it also saves `pending-review.png`.
 
 ## Household review
 

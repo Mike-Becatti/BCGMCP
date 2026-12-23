@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from home_mcp_server.finance import workflow_contract as flow
 
 from .source_reads import _identity
 
@@ -79,7 +80,7 @@ class Quote(Summary):
 READS = {DASHBOARD: Dashboard, EXPLAIN: Explanation, PREVIEW: Quote}
 
 
-async def capabilities(peer, actor):
+async def capabilities(peer, actor, approver=None):
     if peer is None or _identity(actor) is None:
         return {}
     try:
@@ -87,16 +88,21 @@ async def capabilities(peer, actor):
     except Exception:
         return {}
     if {DASHBOARD, EXPLAIN} <= names:
-        return {"finance": True, "finance_preview": PREVIEW in names}
+        flags = {"finance": True, "finance_preview": PREVIEW in names}
+        if flow.PLAN in names:
+            flags["finance_tools"] = [n for n in flow.TOOLS if n in names
+                                       and (n != flow.CONFIRM or approver is not None)]
+        return flags
     return {}
 
 
-async def read(peer, actor, reauthenticate, name, arguments):
+async def read(peer, actor, reauthenticate, name, arguments, *, approval=None):
     identity = _identity(actor)
     if peer is None or identity is None:
         raise HTTPException(403)
     try:
-        result = await peer.call_tool(name, arguments, actor.context_envelope)
+        kwargs = {"approval": approval} if approval else {}
+        result = await peer.call_tool(name, arguments, actor.context_envelope, **kwargs)
     except Exception:
         result = None
     if _identity(reauthenticate()) != identity:
@@ -105,9 +111,25 @@ async def read(peer, actor, reauthenticate, name, arguments):
         if result["isError"] is True:
             code = json.loads(result["content"][0]["text"])["error"]
             raise HTTPException({"access_denied": 403, "revision_changed": 409, "no_open_period": 404,
-                                 "invalid_input": 422}.get(code, 503))
+                                 "invalid_input": 422, "review_required": 409, "approval_required": 403,
+                                 "proposal_expired": 410, "already_applied": 409, "not_applied": 404,
+                                 "insufficient_surplus": 422, "unreconciled": 409,
+                                 "prior_period_unreconciled": 409}.get(code, 503))
         if result["isError"] is not False or type(result["structuredContent"]["version"]) is not int:
             raise ValueError
+        if name in flow.TOOLS:
+            data = flow.TOOLS[name][1].model_validate(result["structuredContent"])
+            if name in (flow.REVIEW, flow.CANCEL) and data.proposal_id != arguments["proposal_id"]:
+                raise ValueError
+            if name in (flow.RECEIPT, flow.CONFIRM) and data.receipt_id != arguments["proposal_id"]:
+                raise ValueError
+            if name in (flow.REVIEW, flow.PREPARE) and data.revision != arguments["revision"]:
+                raise HTTPException(409)
+            if name in (flow.REVIEW, flow.PREPARE) and not data.matches_digest():
+                raise ValueError
+            if name == flow.PREPARE and data.change.model_dump() != arguments["change"]:
+                raise ValueError
+            return data
         data = READS[name].model_validate(result["structuredContent"])
         if data.revision != arguments.get("revision", data.revision):
             raise HTTPException(409)

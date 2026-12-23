@@ -12,7 +12,7 @@ type Identity = {
   login: string;
   display_name: string;
   role: string;
-  capabilities?: { chat: boolean; tools: boolean; icloud?: boolean; icloud_shared?: boolean; finance?: boolean; finance_preview?: boolean };
+  capabilities?: { chat: boolean; tools: boolean; icloud?: boolean; icloud_shared?: boolean; finance?: boolean; finance_preview?: boolean; finance_tools?: string[] };
 };
 
 type ChatMessage = {
@@ -369,6 +369,7 @@ export default function App() {
 
       {screen === 'finance' && identity.capabilities?.finance && <div className="section-panel">
         <FinanceWorkspace key={sessionEpoch} headers={requestHeaders} canPreview={!!identity.capabilities.finance_preview}
+          tools={identity.capabilities.finance_tools}
           onExpired={() => { if (epoch.current === sessionEpoch) sessionEnded(); }} />
       </div>}
       {screen === 'calendar' && <div className="section-panel">{identity.capabilities?.icloud_shared && <ICloudEvents key={"icloud-" + sessionEpoch} manage={Boolean(identity.capabilities.icloud)} now={now} headers={requestHeaders} onBusy={setCalendarBusy} />}<CalendarWorkspace key={sessionEpoch} requestKey={String(sessionEpoch)} view={sourceHttp.view} read={sourceHttp.read} onReauthenticate={() => { if (epoch.current === sessionEpoch) sessionEnded(); }} /></div>}
