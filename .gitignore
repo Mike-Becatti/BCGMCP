@@ -6,6 +6,7 @@ __pycache__/
 node_modules/
 .mcp-auth/
 /.codex-attachments/
+finance.sqlite3*
 .pnpm-store/
 build/
 *.egg-info/

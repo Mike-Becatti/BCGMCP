@@ -54,4 +54,5 @@ home-mcp-server = "home_mcp_server.server:main"
 include = ["home_mcp_server*"]
 
 [tool.setuptools.package-data]
+"home_mcp_server.finance" = ["migrations/*.sql"]
 "home_mcp_server.security" = ["migrations/*.sql", "delivery_migrations/*.sql"]

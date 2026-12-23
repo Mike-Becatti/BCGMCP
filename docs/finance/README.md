@@ -2,17 +2,21 @@
 
 **Milestone 1 is implemented offline.** The [calculator](../../home_mcp_server/integrations/finance/calculation.py)
 and [synthetic tests](../../tests/integrations/finance/test_calculation.py) cover
-the paycheck calculation and purchase previews. The ledger, imports, shared
-finance tools and dashboard remain planned.
+the paycheck calculation and purchase previews.
 
 **Milestone 2 has a synthetic MCP probe.** See the [contract and capability report](mcp-contract.md)
 and [example requests and results](examples-v1.json). The probe uses test identities
 and in-memory state. Both adults' live ChatGPT access remains unverified.
 
+**Milestone 3 adds a [local SQLite ledger](local-ledger.md).** It accepts synthetic
+fixtures, persists reviewed purchases and period statements, and supports recovery
+without either client. Live imports, shared finance tools and the dashboard remain planned.
+
 Run the 11 acceptance scenarios and additional checks from the repository root.
 
 ```sh
 python -B -W error -m unittest tests.integrations.finance.test_calculation -v
+python -B -W error -m unittest tests.integrations.finance.test_ledger -v
 ```
 
 ## Using the calculator

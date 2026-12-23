@@ -23,6 +23,9 @@ Define JSON input/output examples and stable reason codes for dashboard, purchas
 
 ## 3. Local ledger
 
+The [local ledger guide](local-ledger.md) covers the fixture format, recovery
+checks, supported workflows and outstanding integration decisions.
+
 Implement migrations, fixture importer, period snapshots and reconciliation using [the proposed model](architecture.md). Test repeat import, recovery, concurrency, pending matches and closeout. Keep fixtures synthetic. Demonstrate deterministic replay without the PWA.
 
 ## 4. Private YNAB reads
