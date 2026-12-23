@@ -5,6 +5,7 @@ __pycache__/
 .coverage
 node_modules/
 .mcp-auth/
+/.codex-attachments/
 .pnpm-store/
 build/
 *.egg-info/

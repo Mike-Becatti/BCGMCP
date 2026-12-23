@@ -257,9 +257,9 @@ function Publish-GoogleSharingFile {
 foreach($failure in @('bind-source','bind-rw','check','internal','second-check','backup','export','partial','init','health','')){
  Reset-SharingFlow $failure
  $arguments=@{AppImage=$script:newApp;IngressImage=$script:newIngress;OperatorImage=$script:newOperator;EnvFile=$script:flowEnv;PolicyFile=$script:flowPolicy;ManagedFile=$script:flowManaged;WorkDirectory=$script:flowDir;Execute=$true}
- $error=$false;try{$status=Invoke-GoogleSharing @arguments}catch{$error=$true;$script:lastFlowError=$_}
+ $flowFailed=$false;try{$status=Invoke-GoogleSharing @arguments}catch{$flowFailed=$true;$script:lastFlowError=$_}
  if($failure){
-  if(-not $error){throw ('Failure path succeeded: '+$failure)}
+  if(-not $flowFailed){throw ('Failure path succeeded: '+$failure)}
   if($failure -cin @('check','internal')){if(@($script:events|Where-Object {$_ -like 'stop-*'}).Count){throw 'Failed preflight stopped services'}}
   else{if(@($script:rows.Values|Where-Object {$_.service -cin @('app','ingress-proxy','delivery-reconciler','email-worker') -and $_.state -ne 'exited'}).Count){throw 'Failed workflow left a writer running'}}
   if($failure -cin @('second-check','backup') -and $script:events -contains 'export'){throw 'Export happened after failed safety gate'}
@@ -275,7 +275,7 @@ foreach($failure in @('bind-source','bind-rw','check','internal','second-check',
    if($script:events -contains 'init' -or (Get-GoogleSharingHash (Read-GoogleSharingFile $script:flowPolicy)) -cne (Get-GoogleSharingHash $script:nextPolicy) -or (Get-GoogleSharingHash (Read-GoogleSharingFile $script:flowManaged)) -cne (Get-GoogleSharingHash $m1)){throw 'Partial pair did not stay stopped without rollback'}
   }
  }else{
-  if($error){throw $script:lastFlowError}
+  if($flowFailed){throw $script:lastFlowError}
   if($status -cne 'sharing_services_healthy_sign_in_again_Google_unverified'){throw 'Incorrect final safe status'}
   $expected=@('check','stop-ingress-proxy','stop-app','stop-delivery-reconciler','stop-email-worker','check','backup','export','init','recreate','start-worker')
   if(($script:events -join ',') -cne ($expected -join ',')){throw 'Actual workflow order changed'}

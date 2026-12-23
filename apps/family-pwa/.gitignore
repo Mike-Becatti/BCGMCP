@@ -16,6 +16,8 @@ config/todoist_api_token.txt
 config/trello_api_key.txt
 config/trello_api_token.txt
 config/security-policy.json
+config/calendar-managed.json
+config/.google-sharing-*/
 config/security_context_key.bin
 config/home-mcp-delivery-key
 config/home-mcp-delivery-recipients.json
