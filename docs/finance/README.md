@@ -12,6 +12,10 @@ and in-memory state. Both adults' live ChatGPT access remains unverified.
 fixtures, persists reviewed purchases and period statements, and supports recovery
 without either client. Live imports, shared finance tools and the dashboard remain planned.
 
+**Milestone 4 exercises [private YNAB reads](../ynab/finance-reads.md) with fixtures.**
+The owner-side importer handles account, transaction and scheduled transaction
+updates. It has no live transport and adds no MCP tools.
+
 Run the 11 acceptance scenarios and additional checks from the repository root.
 
 ```sh

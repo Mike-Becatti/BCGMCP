@@ -4,6 +4,9 @@ The owner-only client implements fixed GET routes for the configured plan, its
 categories, and a month. This response handling does not add tools or access.
 YNAB remains absent from the family profile.
 
+The separate [finance fixture reader](finance-reads.md) shares this JSON decoder.
+It has an injected test transport and leaves the live route allowlist unchanged.
+
 Malformed or truncated HTTP responses raise a sanitized `UpstreamError` with
 `YNAB API is unavailable; request details suppressed.` The original HTTP protocol
 exception is suppressed from displayed traceback chains. No response body,

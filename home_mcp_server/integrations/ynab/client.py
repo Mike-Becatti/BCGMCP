@@ -32,6 +32,17 @@ def _reject_constant(value: str) -> None:
     raise ValueError("Non-finite JSON constant.")
 
 
+def _decode_response(body: bytes, *, object_pairs_hook=None) -> dict[str, Any]:
+    try:
+        payload = json.loads(body.decode("utf-8"), parse_float=_finite_float,
+                             parse_constant=_reject_constant, object_pairs_hook=object_pairs_hook)
+    except (ValueError, RecursionError):
+        raise UpstreamError("YNAB API returned invalid JSON.") from None
+    if not isinstance(payload, dict):
+        raise UpstreamError("YNAB API returned a non-object JSON response.")
+    return payload
+
+
 def configured_pat() -> str:
     if "YNAB_PAT" in os.environ:
         return os.environ["YNAB_PAT"].strip()
@@ -124,8 +135,7 @@ class YnabReadClient:
         )
         try:
             with self._opener.open(request, timeout=self._settings.timeout_seconds) as response:
-                payload = json.loads(response.read().decode("utf-8"),
-                                     parse_float=_finite_float, parse_constant=_reject_constant)
+                return _decode_response(response.read())
         except HTTPError as exc:
             exc.close()
             raise UpstreamError(f"YNAB API returned HTTP {exc.code}; response details suppressed.") from None
@@ -133,9 +143,6 @@ class YnabReadClient:
             raise UpstreamError("YNAB API is unavailable; request details suppressed.") from None
         except (ValueError, UnicodeDecodeError):
             raise UpstreamError("YNAB API returned invalid JSON.") from None
-        if not isinstance(payload, dict):
-            raise UpstreamError("YNAB API returned a non-object JSON response.")
-        return payload
 
     @staticmethod
     def _data(payload: dict[str, Any]) -> dict[str, Any]:

@@ -30,6 +30,9 @@ Implement migrations, fixture importer, period snapshots and reconciliation usin
 
 ## 4. Private YNAB reads
 
+The [fixture import guide](../ynab/finance-reads.md) covers scope, incremental
+reads, ledger publication and the remaining live integration decisions.
+
 Extend the isolated owner-side client behind mocked transports. Verify scoping, signed milliunits, updates, deletion and redacted failures. Run existing YNAB contract and family isolation tests with synthetic configuration. Do not enable live reads as part of this change.
 
 ## 5. Shared service and first dashboard
