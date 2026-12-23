@@ -4,6 +4,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import asyncio
 import json
+from pathlib import Path
+import sqlite3
+import time
 from typing import Any, Protocol
 
 from openai import AsyncOpenAI
@@ -16,7 +19,10 @@ from .security import Actor, SecuredTool, SecurityGateway
 SYSTEM_INSTRUCTIONS = """You are the private BCG family home assistant.
 Use only the tools supplied for this user. Never claim an action succeeded until its tool result confirms success.
 Financial and YNAB information is unavailable. Never ask for or infer financial data.
-Keep responses concise, friendly, and clear about proposed changes.
+Home handles calendar questions separately, with per-person privacy. Calendar answers are never in task history.
+Never invent events, infer availability, request calendar data, or claim Home lacks calendar access.
+If a schedule request reaches task chat, ask for the intended date and refer to Home's Calendar tab.
+Use plain text without Markdown markup. Keep responses concise, friendly, and clear about proposed changes.
 """
 
 
@@ -39,7 +45,7 @@ class OpenAIResponses:
     def __init__(
         self, *, api_key: str, model: str, max_output_tokens: int = 1024,
         max_input_bytes: int = 32000, timeout_seconds: int = 30,
-        request_limit: int = 12,
+        request_limit: int = 12, usage_path: Path | None = None,
     ) -> None:
         self._client = AsyncOpenAI(api_key=api_key, max_retries=0, timeout=timeout_seconds)
         self._model = model
@@ -47,7 +53,31 @@ class OpenAIResponses:
         self._max_input_bytes = max_input_bytes
         self._timeout_seconds = timeout_seconds
         self._request_limit = request_limit
-        self._requests = 0
+        self._usage_path = usage_path
+        self._recent: list[float] = []
+
+    def _reserve(self) -> None:
+        # One reservation per attempted model call, shared by task and calendar chat.
+        # Store timestamps only. BEGIN IMMEDIATE serializes independent workers.
+        error = ModelBudgetExceeded("Home reached the family's hourly Chat limit. Try later or open Calendar.")
+        now = time.time()
+        if self._usage_path is None:
+            self._recent = [stamp for stamp in self._recent if stamp > now - 3600]
+            if len(self._recent) >= self._request_limit:
+                raise error
+            self._recent.append(now)
+            return
+        db = sqlite3.connect(self._usage_path, timeout=2)
+        try:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("CREATE TABLE IF NOT EXISTS calls (stamp REAL NOT NULL)")
+                db.execute("DELETE FROM calls WHERE stamp <= ?", (now - 3600,))
+                if db.execute("SELECT count(*) FROM calls").fetchone()[0] >= self._request_limit:
+                    raise error
+                db.execute("INSERT INTO calls VALUES (?)", (now,))
+        finally:
+            db.close()
 
     async def respond(self, *, input_items: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
         payload = dict(
@@ -59,13 +89,26 @@ class OpenAIResponses:
             store=False,
             max_output_tokens=self._max_output_tokens,
         )
+        return await self._request(payload)
+
+    async def calendar_text(self, instructions: str, data: dict, schema=None) -> str:
+        # No task tools, tool results, conversation history or provider credentials.
+        payload = dict(model=self._model, instructions=instructions, store=False,
+                       input=canonical_json(data), max_output_tokens=self._max_output_tokens)
+        if schema:
+            payload["text"] = {"format": {"type": "json_schema", "name": "calendar_plan",
+                                         "strict": True, "schema": schema}}
+        result = await self._request(payload)
+        parts = [p["text"] for m in result["output"] if m["type"] == "message"
+                 for p in m["content"] if p["type"] == "output_text"]
+        if len(parts) != 1 or not parts[0].strip():
+            raise RuntimeError("No calendar answer.")
+        return parts[0].strip()
+
+    async def _request(self, payload):
         if len(canonical_json(payload).encode("utf-8")) > self._max_input_bytes:
             raise ValueError("This conversation exceeds the model input limit; start a shorter conversation.")
-        if self._requests >= self._request_limit:
-            raise ModelBudgetExceeded("The local test model request limit has been reached.")
-        # Reserve before awaiting. Failures and timeouts also consume the budget;
-        # never retry an uncertain billable request automatically.
-        self._requests += 1
+        self._reserve()
         async with asyncio.timeout(self._timeout_seconds):
             response = await self._client.responses.create(**payload)
         if response.status != "completed":

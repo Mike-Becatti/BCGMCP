@@ -104,6 +104,7 @@ class CalendarItem:
     title: str | None = None
     description: str | None = None
     location: str | None = None
+    ordinary: bool = False
 
     def __post_init__(self):
         _id(self.id)
@@ -126,6 +127,9 @@ class CalendarItem:
         result = {"id": _id(self.id), "projection": self.projection.value, "busy": self.busy, "span": timing}
         if self.projection is not Projection.FREEBUSY:
             result["title"] = self.title
+        # Internal broker signal only. Absent means local-only, including on older builds.
+        if self.projection is Projection.SUMMARY and self.ordinary is True:
+            result["ordinary"] = True
         if self.projection is Projection.DETAILS:
             result.update(description=self.description, location=self.location)
         return result

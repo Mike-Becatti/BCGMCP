@@ -260,6 +260,9 @@ print(json.dumps({'count':count,'forbidden_attempts':attempts,'error_path':bool(
                 environment=os.environ.copy()
                 if self.system_root:environment['SystemRoot']=self.system_root
                 environment['HOME_MCP_PROFILE']='owner' if owner else 'family'
+                if owner:
+                    # The import probe must never depend on the owner's private .env.
+                    environment['YNAB_PAT']='synthetic-initialize-only'
                 environment['HOME_MCP_SECURITY_FACTORY']=FACTORY
                 environment['HOME_MCP_SECURITY_DATABASE']=str(self.database)
                 forbidden=['icalendar','dateutil'] if ha else ['websockets'] if google else ['icalendar','dateutil','websockets']

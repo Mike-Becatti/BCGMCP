@@ -300,7 +300,8 @@ class GoogleReadBroker:
         def before_read():
             self._source_gate(context, spec)  # Outside Domain provider-availability catch.
 
-        batch = adapter.read_window(window, budget=budget, before_read=before_read)
+        batch = adapter.read_window(window, budget=budget, before_read=before_read,
+                                    protect_family=True)
         resources = tuple(classify_event_resource(source, event) for event in batch.events)
         levels = self._levels(context, resources, maximum_projection)
         items = []
@@ -311,7 +312,8 @@ class GoogleReadBroker:
             row = project_event(event, CalendarProjection(level))
             if row is not None:
                 items.append(CalendarItem(event.identity.event_id, mapping[level], event.span, row['busy'],
-                    row.get('title'), row.get('description'), row.get('location')))
+                    row.get('title'), row.get('description'), row.get('location'),
+                    ordinary=level == 'summary' and event.provider_private is False))
         result = CalendarRead(source_id, uuid4(), self._now(), spec.interpretation.calendar_timezone,
                               window, tuple(items))
         body = encode_read_response(result, max_output_bytes=limits.max_output_bytes)

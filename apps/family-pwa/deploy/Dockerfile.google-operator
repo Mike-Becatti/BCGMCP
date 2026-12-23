@@ -1,0 +1,28 @@
+# This is the reviewed local app artifact, not a floating registry base.
+FROM home-family-source-app@sha256:79e5e2a44bad3e7b76872c2d8ff05f427f321fc8d1e588b142bdaa96a809a6e2
+USER 0:10001
+WORKDIR /app
+ARG SOURCE_REVISION
+ARG SOURCE_ARCHIVE_SHA256
+LABEL org.opencontainers.image.revision="${SOURCE_REVISION}" \
+      home.operator.source-archive-sha256="${SOURCE_ARCHIVE_SHA256}" \
+      home.operator.base-index="sha256:79e5e2a44bad3e7b76872c2d8ff05f427f321fc8d1e588b142bdaa96a809a6e2"
+RUN python -c "import os,re; assert re.fullmatch('[0-9a-f]{40}', os.environ.get('SOURCE_REVISION','')); assert re.fullmatch('[0-9a-f]{64}', os.environ.get('SOURCE_ARCHIVE_SHA256',''))"
+# Replace inherited Root source; do not leave deleted modules from the old image.
+RUN rm -rf /app/home_mcp_server
+COPY home_mcp_server/ /app/home_mcp_server/
+RUN test -f /app/home_mcp_server/google_calendar_operator.py
+COPY requirements-google-oauth-operator.lock /operator/requirements.lock
+RUN /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp PIP_CONFIG_FILE=/dev/null \
+    python -m pip --isolated --disable-pip-version-check install --no-input \
+    --no-cache-dir --require-hashes --only-binary=:all: --index-url https://pypi.org/simple \
+    -r /operator/requirements.lock
+RUN python -m pip --isolated --disable-pip-version-check check && \
+    install -d -o 0 -g 10001 -m 0750 /operator-private /operator-key /source-read /operator-input && \
+    install -d -o 0 -g 10001 -m 0700 /operator-private/tokens && \
+    install -d -o 0 -g 10001 -m 0750 /source-read/access
+HEALTHCHECK NONE
+# Clear the app base's baked family/provider environment at the actual entrypoint.
+ENTRYPOINT ["/usr/bin/env", "-i", "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/nonexistent", "PYTHONDONTWRITEBYTECODE=1", "PYTHONUNBUFFERED=1", "python", "-s", "-B", "-m", "home_mcp_server.google_calendar_operator"]
+# There is no automatic connect, provisioning or activation command.
+CMD []

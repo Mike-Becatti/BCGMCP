@@ -21,3 +21,5 @@
 .source-workspace-kinds { display: flex; gap: 6px; }
 .source-workspace button[aria-pressed="true"] { color: #fff; background: #173f31; }
 @media (max-width: 480px) { .source-workspace-controls > .source-workspace-field { flex: 1 1 100%; } .source-workspace .source-calendar-heading { flex-wrap: wrap; } }
+.icloud-editor { border: 1px solid #bdc9bf; border-radius: 12px; display: grid; gap: 12px; min-width: 0; padding: 14px; }
+.icloud-editor input[type="checkbox"] { vertical-align: middle; margin: 0 6px 0 0; width: 20px; }

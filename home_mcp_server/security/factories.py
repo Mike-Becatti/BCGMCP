@@ -556,6 +556,23 @@ class CanonicalPwaSecurityGateway:
             samesite="strict",
         )
 
+    def icloud_enabled(self) -> bool:
+        kernel = getattr(self, "_kernel", None)
+        return kernel is not None and kernel.registry.get("home_icloud_list_shared_events") is not None
+
+    def can_manage_icloud(self, actor: Any) -> bool:
+        # Presentation hint only. The server rechecks both ownership and policy on every action.
+        try:
+            if self._kernel.registry.get("home_icloud_list_my_events") is None:
+                return False
+            from ..icloud_broker import OPERATIONS
+            context = self._actor_context(actor)
+            allowed = {self._proposals.authorize_preflight(context, name, {}, now=datetime.now(timezone.utc))
+                       .collection_ids for name in OPERATIONS}
+            return len(allowed) == 1
+        except Exception:
+            return False
+
     def secure_catalog(self, actor: Any, tools: list[dict[str, Any]]) -> list[Any]:
         context = self._actor_context(actor)
         now = datetime.now(timezone.utc)
@@ -563,7 +580,8 @@ class CanonicalPwaSecurityGateway:
         secured: list[Any] = []
         for tool in tools:
             name = tool.get("name")
-            if not isinstance(name, str) or name.startswith("ynab_"):
+            # Calendar data and pending edits belong outside the general task chat history.
+            if not isinstance(name, str) or name.startswith(("ynab_", "home_icloud_")):
                 continue
             descriptor = self._kernel.registry.get(name)
             if descriptor is None:

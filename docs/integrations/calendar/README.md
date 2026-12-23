@@ -127,9 +127,9 @@ for DETAILS. No IDs, UID, ETag or attendees are emitted. Legacy `project_events`
 delegates to both helpers and retains its old opaque-ID output only for parity;
 it is not the new Core wire facade or a replacement durable authority.
 
-This chunk does not implement CalDAV complete-agenda bridging, a local Day/Week
-window helper, Root read-spec/source selection, durable source/context credential
-gates, final projection audit, cache persistence or runtime/PWA wiring.
+The iCloud reader below uses the shared civil day/week helper. A live iCloud
+connection still needs authenticated transport, account and collection selection,
+per-viewer authorization and integration into the running app.
 
 `models.py` defines immutable account/source bindings, distinct exclusive-end
 all-day dates and aware timed spans, source-scoped event/occurrence identities,
@@ -155,14 +155,26 @@ malformed records, mixed dates/times and ambiguous offsetless DST times fail clo
 
 `caldav.py` exposes `CaldavReadAdapter(source, transport)`, `discover()`,
 `sync(supports_sync=..., cursor=None)` and conditional `get_resource(url, etag=None)`.
-Discovery returns candidates only; it does not bind or grant sources. URLs are
+Discovery returns calendar names for local selection only. Bind each collection
+by its confirmed account and URL. A display name confers no authority. URLs are
 limited to the official CalDAV bootstrap host and numeric iCloud shard hosts,
 then locked to the trusted collection. RFC6578 sync uses opaque collection tokens;
 fallback fully enumerates ETags. Up to 1,000 resources are multiget in batches of
 100. Missing data, ETag races, unexpected resource URLs, DTD/entity XML and partial
 results reject the whole batch. Returned calendar-data is raw, protected content;
 `parse_ics` now normalizes it using the isolated approved parser dependencies. Redirects currently
-fail closed; live provider discovery compatibility is not established.
+fail closed. Live provider discovery compatibility is unverified.
+
+The offline-tested iCloud adapter's `read_window` uses the [CalDAV calendar query](https://www.rfc-editor.org/rfc/rfc4791.html#section-7.8)
+to request complete event resources for one local day or week. It limits the
+response to 1 MiB, 250 resources and 2,000 expanded occurrences. It rejects
+incomplete reports and duplicate identities. Unsupported recurrence or time
+zones fail the read. The reader removes notes and locations and marks AW,
+untitled, Private and Confidential events as protected, including renamed
+exceptions on a protected series. Returned facts are sensitive internal data.
+Only an authorized broker may project these for a specific viewer. The existing
+Google broker and HTTP endpoints are unchanged. No iCloud credentials are
+stored or used by these tests.
 
 `projection.py` exposes `project_events(kernel, context, source, events, tools, now)`.
 It consumes existing canonical batch authorization for three registered VIEW

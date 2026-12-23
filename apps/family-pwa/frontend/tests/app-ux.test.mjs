@@ -12,6 +12,11 @@ after(async () => { await server.close(); });
 const { api, ApiError, errorMessage, receiptText, reviewExpired, SubmissionGate } = await server.ssrLoadModule('/src/requests.ts');
 const { ChatConfirmation, default: App } = await server.ssrLoadModule('/src/App.tsx');
 const { TaskConfirmation, retryTaskCancellation } = await server.ssrLoadModule('/src/Tasks.tsx');
+const productionReads = await server.ssrLoadModule('/src/sourceReads.ts');
+const productionRequests = await server.ssrLoadModule('/src/requests.ts');
+const { sourceHttp } = await server.ssrLoadModule('/src/sourceHttp.ts');
+const productionDevices = await server.ssrLoadModule('/src/deviceReads.ts');
+const { deviceHttp } = await server.ssrLoadModule('/src/deviceHttp.ts');
 const now = Date.parse('2026-12-13T00:00:00Z');
 const pending = {
   id: 'synthetic-proposal', tool_name: 'trello_update_home_card', expires_at: '2026-12-13T00:05:00Z', binding_sha256: 'a'.repeat(64),
@@ -148,11 +153,6 @@ test('initial app exposes a session status instead of prematurely showing sign-i
 
 // Actual App + Workspace functions and production HTTP/Reader implementations.
 // Hook/JSX/passive scheduling is synthetic, not mounted React/browser evidence.
-const productionReads = await server.ssrLoadModule('/src/sourceReads.ts');
-const productionRequests = await server.ssrLoadModule('/src/requests.ts');
-const { sourceHttp } = await server.ssrLoadModule('/src/sourceHttp.ts');
-const productionDevices = await server.ssrLoadModule('/src/deviceReads.ts');
-const { deviceHttp } = await server.ssrLoadModule('/src/deviceHttp.ts');
 const workspaceSource = await fs.readFile(new URL('../src/CalendarWorkspace.tsx', import.meta.url), 'utf8');
 const devicesSource = await fs.readFile(new URL('../src/DevicesWorkspace.tsx', import.meta.url), 'utf8');
 const appSource = await fs.readFile(new URL('../src/App.tsx', import.meta.url), 'utf8');
@@ -172,7 +172,7 @@ function functionSchedule(code, bindings = {}) {
     useEffect(effect, deps) { const index = cursor++, old = slots[index]; if (!old || deps.some((value, i) => !Object.is(value, old.deps[i]))) pending.push({ index, effect, deps }); },
   };
   const exports = {};
-  vm.runInNewContext(code, { exports, ...hooks, ...productionReads, ...productionDevices, ...productionRequests, sourceHttp, deviceHttp, ...bindings, crypto: globalThis.crypto, Date, window: globalThis.window, React: { createElement: (type, props, ...children) => ({ type, props: { ...props, children } }) } });
+  vm.runInNewContext(code, { exports, AbortController, ...hooks, ...productionReads, ...productionDevices, ...productionRequests, sourceHttp, deviceHttp, ...bindings, crypto: globalThis.crypto, Date, window: globalThis.window, React: { createElement: (type, props, ...children) => ({ type, props: { ...props, children } }) } });
   return { component: exports.component, render(props) { cursor = 0; return exports.component(props); }, flush() { for (const next of pending.splice(0)) { slots[next.index]?.cleanup?.(); slots[next.index] = { deps: next.deps, cleanup: next.effect() }; } }, unmount() { for (const slot of slots) slot?.cleanup?.(); } };
 }
 function nodes(tree) { if (!tree || typeof tree !== 'object') return []; if (Array.isArray(tree)) return tree.flatMap(nodes); return [tree, ...nodes(tree.props?.children)]; }
@@ -383,4 +383,31 @@ test('actual Devices OFF503 is neutral one-read unavailability without logout, p
     ui.app.render(); ui.app.flush(); await ticks(); let tree = ui.app.render(); button(tree, 'Devices').props.onClick(); const props = ui.workspaceNode(ui.app.render()).props; ui.workspace.render(props); ui.workspace.flush(); await ticks(); const state = ui.workspace.render(props).props.state;
     assert.equal(state.kind, 'error'); assert.ok(!JSON.stringify(state).includes('PRIVATE')); assert.ok(content(ui.app.render()).includes(who.display_name)); assert.deepEqual(calls, ['/api/me', '/api/source-reads/home-assistant/view']);
   } finally { ui.cleanup(); }
+});
+
+test('App sends natural questions and follow-ups to one conversation, clearing private answers on exit', async () => {
+  const calls = [];
+  const ui = await syntheticApp(async (path, init) => {
+    if (path === '/api/me') return response(who);
+    assert.equal(path, '/api/chat');
+    calls.push(JSON.parse(init.body));
+    return {...response({conversation_id: sid, message: 'Synthetic schedule ' + calls.length, pending_action:null}),
+            headers: {get: name => name === 'X-Home-Calendar' ? '1' : null}};
+  });
+  try {
+    ui.app.render(); ui.app.flush(); await ticks();
+    for (const value of ['What does next week look like?', 'Calendar', 'Could we squeeze in lunch after that?']) {
+      find(ui.app.render(), 'textarea').props.onChange({target:{value}});
+      await find(ui.app.render(),'form').props.onSubmit({preventDefault() {}});
+      const tree = ui.app.render();
+      assert.ok(content(tree).includes('Synthetic schedule ' + calls.length));
+      assert.ok(!content(tree).includes('Synthetic schedule ' + (calls.length - 1)));
+      assert.equal(calls.at(-1).message, value);
+      assert.equal(calls.at(-1).conversation_id, calls.length === 1 ? null : sid);
+    }
+    assert.equal(calls.length, 3);
+    button(ui.app.render(),'Calendar').props.onClick();
+    button(ui.app.render(),'Chat').props.onClick();
+    assert.doesNotMatch(content(ui.app.render()),/Synthetic schedule|squeeze in lunch/);
+  } finally {ui.cleanup();}
 });

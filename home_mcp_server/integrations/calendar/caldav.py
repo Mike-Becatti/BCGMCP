@@ -1,14 +1,16 @@
-"""Bounded iCloud CalDAV discovery and raw resource reads. No ICS parser or writes."""
+"""Read-only iCloud CalDAV discovery, raw resources and bounded day/week queries."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import date
 import re
 from urllib.parse import unquote, urljoin, urlsplit
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
 from uuid import UUID
 
-from .models import CalendarError, CalendarSource, Provider, SyncCursor, opaque
+from .models import CalendarError, CalendarSource, EventFacts, Provider, SyncCursor, ZoneResolver, opaque
+from .time_windows import WindowKind, civil_query_window
 from .transport import ReadTransport, checked_read, validate_https
 
 
@@ -34,6 +36,8 @@ def icloud_url(value: str, *, base: str = "https://caldav.icloud.com/") -> str:
 class DiscoveredCalendar:
     url: str
     supports_sync: bool
+    # Only for local calendar selection. Identically named calendars are common.
+    display_name: str | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -141,7 +145,7 @@ class CaldavReadAdapter:
             if len(matches) != 1 or not matches[0]:
                 raise CalendarError("calendar.invalid_discovery")
             url = icloud_url(matches[0], base=url)
-        body = b'<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:supported-report-set/></d:prop></d:propfind>'
+        body = b'<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:displayname/><d:supported-report-set/></d:prop></d:propfind>'
         root = self._report(url, body, depth="1")
         result, seen = [], set()
         for response in root.findall(D + "response"):
@@ -160,7 +164,9 @@ class CaldavReadAdapter:
                     raise CalendarError("calendar.invalid_collection_url")
                 reports = props.get(D + "supported-report-set")
                 supports = reports is not None and reports.find(".//" + D + "sync-collection") is not None
-                result.append(DiscoveredCalendar(href, supports))
+                name = props.get(D + "displayname")
+                label = name.text.strip() if name is not None and name.text else None
+                result.append(DiscoveredCalendar(href, supports, opaque(label, maximum=256) if label else None))
         if len(result) > 100:
             raise CalendarError("calendar.discovery_budget_exhausted")
         return tuple(result)
@@ -186,6 +192,57 @@ class CaldavReadAdapter:
         except UnicodeError:
             raise CalendarError("calendar.invalid_provider_resource") from None
         return CaldavResource(url, opaque(response.etag), text)
+
+    def read_window(self, *, chosen_date: date, kind: WindowKind, week_start: int,
+                    resolve_zone: ZoneResolver) -> tuple[EventFacts, ...]:
+        """One collection, one day or week. Internal facts still require per-viewer authorization."""
+        from .ics import parse_ics
+        from .recurrence import expand_document
+        from .window_read import _protected_title
+
+        window = civil_query_window(chosen_date=chosen_date, kind=kind, week_start=week_start,
+                                    timezone_name=self.source.timezone_name, resolve_zone=resolve_zone)
+        # Request entire matching resources. Server-expanded instances can lose the
+        # original series title and privacy classification when an exception is renamed.
+        body = ('<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+                '<d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter>'
+                '<c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT">'
+                f'<c:time-range start="{window.start:%Y%m%dT%H%M%SZ}" end="{window.end:%Y%m%dT%H%M%SZ}"/>'
+                '</c:comp-filter></c:comp-filter></c:filter></c:calendar-query>').encode()
+        root = self._report(self.collection, body, method="REPORT", depth="1")
+        if len(root) > 250 or any(child.tag != D + "response" for child in root):
+            raise CalendarError("calendar.invalid_window_page")
+        events, resources, uids, identities = [], set(), set(), set()
+        for response in root:
+            hrefs = response.findall(D + "href")
+            if (len(hrefs) != 1 or not hrefs[0].text or response.find(D + "status") is not None
+                    or response.find(D + "error") is not None
+                    or any(_status(p.findtext(D + "status")) != 200 for p in response.findall(D + "propstat"))):
+                raise CalendarError("calendar.invalid_provider_resource")
+            href = icloud_url(hrefs[0].text, base=self.collection)
+            self._member(href, self.collection)
+            if href in resources:
+                raise CalendarError("calendar.duplicate_provider_identity")
+            resources.add(href)
+            props = _properties(response)
+            etag, data = props.get(D + "getetag"), props.get(C + "calendar-data")
+            if etag is None or not etag.text or data is None or not data.text or len(data):
+                raise CalendarError("calendar.invalid_provider_resource")
+            doc = parse_ics(self.source, href, etag.text, data.text.encode(), resolve_zone)
+            master = next(e.facts for e in doc.events if e.facts.identity.series_id is None)
+            if master.identity.uid in uids:
+                raise CalendarError("calendar.duplicate_provider_identity")
+            uids.add(master.identity.uid)
+            protected = master.provider_private or _protected_title(master.title)
+            for occurrence in expand_document(doc, self.source, window, resolve_zone):
+                facts = occurrence.facts
+                if len(events) >= 2000 or facts.identity.event_id in identities:
+                    raise CalendarError("calendar.invalid_window_event_set")
+                identities.add(facts.identity.event_id)
+                events.append(replace(facts, description=None, location=None,
+                                      provider_private=protected or facts.provider_private
+                                      or _protected_title(facts.title)))
+        return tuple(events)
 
     def sync(self, *, supports_sync: bool, cursor: SyncCursor | None = None) -> CaldavBatch:
         if type(supports_sync) is not bool or cursor is not None and not supports_sync:

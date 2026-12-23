@@ -8,7 +8,7 @@ import { completeRoutineTool, CompletionReference, CompletionVerifications, read
 
 export type HumanReview = { schema_version: 1; summary: string; changes: Record<string, unknown> };
 export type Preview = { proposal_id: string; tool_name: string; action: string; operation: string; state: string; expires_at: string; binding_sha256: string; arguments_sha256: string; preview: HumanReview };
-type Receipt = { proposal_id: string; state: string; local_state: string; expires_at: string; retry_allowed: false; cancellation_requested?: boolean };
+export type Receipt = { proposal_id: string; state: string; local_state: string; expires_at: string; retry_allowed: false; cancellation_requested?: boolean };
 export type Requester = <T>(path: string, init?: RequestInit) => Promise<T>;
 
 export async function retryTaskCancellation(proposalId: string, api: Requester, headers: HeadersInit,
@@ -58,8 +58,9 @@ export function TaskConfirmation({ preview, busy, submitted, cancellationRequest
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => { heading.current?.focus(); }, [preview.proposal_id]);
   const retryCancellation = receipt?.proposal_id === preview.proposal_id && ['proposed', 'confirmed'].includes(receipt.state);
-  return <section className="confirmation" aria-label="Review task change">
-    <h2 tabIndex={-1} ref={heading}>{cancellationRequested ? 'Cancellation status' : 'Review task change'}</h2>
+  const label = preview.tool_name?.startsWith('home_icloud_') ? 'Review calendar change' : 'Review task change';
+  return <section className="confirmation" aria-label={label}>
+    <h2 tabIndex={-1} ref={heading}>{cancellationRequested ? 'Cancellation status' : label}</h2>
     <Review review={preview.preview} />
     <p>{submitted || cancellationRequested ? 'The outcome must be checked; the review expiry does not establish what happened.' : reviewExpired(preview.expires_at, now) ? 'This review has expired. Cancel it and prepare a new review.' : `Expires ${new Date(preview.expires_at).toLocaleString()}. Confirmation applies only to this review.`}</p>
     <div className="confirmation-actions"><button className="secondary" disabled={busy || submitted || (cancellationRequested && !retryCancellation)} onClick={() => onResolve('cancel')}>{cancellationRequested ? 'Retry cancellation' : 'Cancel change'}</button><button className="primary" disabled={busy || submitted || cancellationRequested || reviewExpired(preview.expires_at, now)} onClick={() => onResolve('confirm')}>{busy && submitted ? 'Confirming…' : 'Confirm change'}</button></div>

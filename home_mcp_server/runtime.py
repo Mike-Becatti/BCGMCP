@@ -9,7 +9,10 @@ import inspect
 import os
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Mapping, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Protocol
+
+if TYPE_CHECKING:
+    from .icloud_broker import ICloudBroker
 
 from .security import (
     Action,
@@ -151,6 +154,7 @@ class ServerRuntime:
     security: FamilySecurityDependencies
     task_broker: TaskBrokerLike | None = None
     rpc_bindings: Mapping[str, Any] = field(default_factory=dict)
+    icloud_broker: ICloudBroker | None = None
 
     def __post_init__(self) -> None:
         if self.profile is not StartupProfile.FAMILY:
@@ -198,7 +202,7 @@ class ServerRuntime:
                 if self.bindings[name].model_visible]
 
 
-def load_family_runtime(factory_path: str | None, database_value: str | None) -> ServerRuntime:
+def load_family_runtime(factory_path: str | None, database_value: str | None, *, icloud_resolver=None) -> ServerRuntime:
     """Load production family dependencies without any development fallback."""
     factory = _load_factory(factory_path)
     mode = os.environ.get('HOME_MCP_GOOGLE_READS', 'off')
@@ -226,6 +230,12 @@ def load_family_runtime(factory_path: str | None, database_value: str | None) ->
             raise ValueError('Source read configuration is invalid.') from None
     database_path = _security_database(database_value)
     bindings = _family_bindings()
+    if icloud_resolver is not None:
+        from .icloud_broker import ICloudBroker, owner_bindings
+        from .security.factories import create_mcp_security_runtime
+        if factory is not create_mcp_security_runtime or not callable(icloud_resolver):
+            raise ValueError("Calendar management requires the canonical runtime.")
+        bindings.update(owner_bindings())
     rpc_bindings = source.bindings if source is not None else {}
     registry = DescriptorRegistry(binding.descriptor for binding in (*bindings.values(), *rpc_bindings.values()))
     dependencies = factory(
@@ -238,7 +248,8 @@ def load_family_runtime(factory_path: str | None, database_value: str | None) ->
     if source is not None:
         source.connect(dependencies)
     runtime = ServerRuntime(StartupProfile.FAMILY, bindings, registry, dependencies, rpc_bindings=rpc_bindings)
-    return replace(runtime, task_broker=_create_task_broker(runtime))
+    return replace(runtime, task_broker=_create_task_broker(runtime),
+                   icloud_broker=ICloudBroker(runtime, icloud_resolver) if icloud_resolver is not None else None)
 
 
 def _create_task_broker(runtime: ServerRuntime):

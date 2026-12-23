@@ -142,6 +142,64 @@ current-source plus durable VIEW/audit gate before public projection. Registry
 lookup cannot replace those gates. No role/custodian/active flag is a grant.
 No calendar/device source is registered or activated by this checkpoint.
 
+## Complete producer snapshot and pure codec
+
+Trusted operator code can use these public APIs without importing private parser
+helpers. They are data APIs, not RPCs, permissions, credential access or publication:
+
+```python
+ReadSpecDocument(generation: int, specs: tuple[ReadSpec, ...])
+ReadSpecDocumentSnapshot(document: ReadSpecDocument, raw_sha256: str)
+decode_read_spec_document(raw: bytes) -> ReadSpecDocument
+encode_read_spec_document(document: ReadSpecDocument) -> bytes
+registry.snapshot_document_current(*, now: datetime) -> ReadSpecDocumentSnapshot
+```
+
+The exact frozen models have redacted representations and immutable tuples. The
+complete snapshot retains every accepted spec: inactive sources and accounts,
+foreign households, both audiences, all three providers, and multiple sources
+sharing one consistent account. The existing schema has **no standalone accounts
+table**: zero-source account rows were never accepted. An extra `accounts` field
+is rejected, not silently discarded or invented. Existing global duplicate and
+AccountBinding-copy consistency validation already applies to inactive entries;
+this slice does not introduce a different family lookup acceptance rule.
+
+The codec performs no registry/credential/provider I/O. Existing canonical
+calendar constructors may consult the public IANA timezone database through
+stdlib ZoneInfo; no private configuration or network is read for that validation.
+The decoder reuses the existing strict closed parser and canonical typed
+constructors, including full fingerprint equality. It never repairs a wrong
+supplied fingerprint. The encoder uses the same schema, validates through those
+same constructors/parser, sorts specs by source UUID and object keys, and emits
+UTF-8 JSON with exactly one final LF. Its entire output including LF is bounded
+by 1 MiB, counted incrementally including LF; there are at most64 specs. Opaque IDs and approved text are preserved,
+not trimmed or normalized. A semantic round-trip may reorder specs into that
+deterministic order. Encoding is not a promise to preserve original raw whitespace:
+publishing changed bytes requires a new generation even if semantics are equal.
+
+`snapshot_document_current` validates an aware clock before I/O, then uses the
+existing instance lock and **one** fresh protected FD read. Its generation,
+complete specs and lowercase SHA-256 derive from those same actual bytes; the
+digest is not the hash of re-encoded JSON. Snapshot and existing filtered lookup/
+enumeration calls share the same process-local raw-byte generation highwater.
+The constructor still does no I/O. Removal, invalid bytes and read faults do not
+yield a stale snapshot. All Linux FD/path/inode/ACL/permission checks are unchanged.
+
+Unlike a family enumeration, this method intentionally has no household or audience
+filter. It is only for a trusted whole-document producer; it must not be exposed
+as a family endpoint, model tool or navigation list. A later publisher must retain
+unrelated and inactive entries when changing all sources for one account. Source
+owner, credential custodian and family caller remain separate identities.
+
+The raw digest is optimistic comparison metadata, **not external CAS**, signed
+producer evidence, a grant or restart rollback protection. Future effectful code
+must recheck under its sole-writer lock and use independently reviewed durable
+journaling/publication/provenance. This slice writes no registry or credential
+files, refreshes no OAuth token, supplies no vault, and changes no default-OFF
+runtime/configuration/policy. No real credentials are accepted through chat or
+model/tool arguments. Native proof of unchanged FD code does not establish the
+new producer's publication, mount origin or crash recovery.
+
 ## Focused proof and limits
 
 ```powershell
