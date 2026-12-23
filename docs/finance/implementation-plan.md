@@ -16,6 +16,9 @@ Report every test run and the 600 → 250 → 150 preview case. Include new file
 
 ## 2. MCP feasibility and contracts
 
+See the [v1 contract and test evidence](mcp-contract.md) for the synthetic check
+and the remaining live account and deployment checks.
+
 Define JSON input/output examples and stable reason codes for dashboard, purchase preview and a local pending purchase with review and confirmation. Map existing canonical security services and model verified per-user access. Run the synthetic capability check in [MCP parity](mcp-parity.md) before relying on an external client. Record verified, deferred and unavailable capabilities separately.
 
 ## 3. Local ledger

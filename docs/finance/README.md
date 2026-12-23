@@ -5,6 +5,10 @@ and [synthetic tests](../../tests/integrations/finance/test_calculation.py) cove
 the paycheck calculation and purchase previews. The ledger, imports, shared
 finance tools and dashboard remain planned.
 
+**Milestone 2 has a synthetic MCP probe.** See the [contract and capability report](mcp-contract.md)
+and [example requests and results](examples-v1.json). The probe uses test identities
+and in-memory state. Both adults' live ChatGPT access remains unverified.
+
 Run the 11 acceptance scenarios and additional checks from the repository root.
 
 ```sh

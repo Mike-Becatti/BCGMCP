@@ -1,0 +1,44 @@
+[
+  {
+    "name": "finance_dashboard",
+    "arguments": {},
+    "result": {
+      "version": 1, "revision": 1, "currency": "USD",
+      "as_of": "2026-05-10", "next_payday": "2026-05-15", "days_remaining": 5,
+      "status": "available", "remainder": 250000, "reasons": [],
+      "breakdown": {
+        "net_pay": 3000000, "adjustments": 0, "protected": 1800000,
+        "uncovered_posted": 350000, "uncovered_pending": 0, "remaining_essentials": 600000
+      }
+    }
+  },
+  {
+    "name": "finance_preview_purchase",
+    "arguments": {"revision": 1, "currency": "USD", "amount": 100000},
+    "result": {
+      "version": 1, "revision": 1, "currency": "USD",
+      "before": 250000, "after": 150000, "status": "available", "reasons": []
+    }
+  },
+  {
+    "name": "finance_prepare_change",
+    "arguments": {
+      "revision": 1, "kind": "add_pending", "currency": "USD", "amount": 80000,
+      "label": "Household supplies"
+    },
+    "result": {
+      "version": 1, "revision": 1, "currency": "USD", "kind": "add_pending",
+      "proposal_id": "proposal-1", "expires_at": "2026-05-10T16:05:00Z",
+      "amount": 80000, "label": "Household supplies",
+      "before": 250000, "after": 170000, "status": "available", "reasons": []
+    }
+  },
+  {
+    "name": "finance_confirm_change",
+    "arguments": {"revision": 1, "proposal_id": "proposal-1"},
+    "result": {
+      "version": 1, "revision": 2, "currency": "USD", "receipt_id": "receipt-1",
+      "kind": "add_pending", "status": "applied", "remainder": 170000
+    }
+  }
+]
