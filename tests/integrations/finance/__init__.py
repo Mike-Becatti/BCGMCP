@@ -1,0 +1,1 @@
+"""Synthetic household finance tests."""

@@ -1,9 +1,28 @@
-# Household finance proposal
+# Household finance
 
-**Planning only.** The first proposed milestone is an offline paycheck calculation
-using synthetic inputs. The [acceptance scenarios](acceptance-tests.md) describe
-expected results. No household finance calculator, ledger or shared finance tools
-exist at the [reviewed revision](https://github.com/Mike-Becatti/BCGMCP/commit/fb0ac877799e2ea54076381cc6c7db75c0c98990).
+**Milestone 1 is implemented offline.** The [calculator](../../home_mcp_server/integrations/finance/calculation.py)
+and [synthetic tests](../../tests/integrations/finance/test_calculation.py) cover
+the paycheck calculation and purchase previews. The ledger, imports, shared
+finance tools and dashboard remain planned.
+
+Run the 11 acceptance scenarios and additional checks from the repository root.
+
+```sh
+python -B -W error -m unittest tests.integrations.finance.test_calculation -v
+```
+
+## Using the calculator
+
+Pass `calculate` a `PayPeriod` with local New York dates and integer milliunits.
+The caller supplies current facts in one currency, flags missing or stale data,
+and replaces a matched pending expense with its posted version. Each expense
+names the funds it draws on in `coverage`. The uncovered portion counts as
+spending. Use `forecast_use` to reduce the remaining essential estimate by the
+part of that spending already anticipated.
+
+`preview_purchase` returns a hypothetical result without changing the period.
+`transfer_allowance` and `revise_estimate` return new periods. A `review` result
+has reasons and no remainder. A zero remainder is valid.
 
 ## The outcome
 
@@ -15,7 +34,7 @@ The same household must eventually operate entirely through ChatGPT connected to
 
 1. [Household workflow and decisions](requirements.md)
 2. [Calculation rules](calculation-rules.md)
-3. [Executable scenarios to implement](acceptance-tests.md)
+3. [Acceptance scenarios](acceptance-tests.md)
 4. [Repository integration and data model](architecture.md)
 5. [Authorization and client parity](mcp-parity.md)
 6. [Implementation milestones and continuation prompt](implementation-plan.md)
