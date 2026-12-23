@@ -4,6 +4,7 @@ import { ActionStatus, api, ApiError, receiptText, reviewExpired, SubmissionGate
 import ICloudEvents from './ICloudEvents';
 import CalendarWorkspace from './CalendarWorkspace';
 import { sourceHttp } from './sourceHttp';
+import FinanceWorkspace from './FinanceWorkspace';
 import DevicesWorkspace from './DevicesWorkspace';
 import { deviceHttp } from './deviceHttp';
 
@@ -11,7 +12,7 @@ type Identity = {
   login: string;
   display_name: string;
   role: string;
-  capabilities?: { chat: boolean; tools: boolean; icloud?: boolean; icloud_shared?: boolean };
+  capabilities?: { chat: boolean; tools: boolean; icloud?: boolean; icloud_shared?: boolean; finance?: boolean; finance_preview?: boolean };
 };
 
 type ChatMessage = {
@@ -91,7 +92,7 @@ export default function App() {
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [screen, setScreen] = useState<'chat' | 'todoist' | 'trello' | 'calendar' | 'devices'>('chat');
+  const [screen, setScreen] = useState<'chat' | 'todoist' | 'trello' | 'calendar' | 'devices' | 'finance'>('chat');
   const [visited, setVisited] = useState<('todoist' | 'trello')[]>([]);
   const [taskBusy, setTaskBusy] = useState({ todoist: false, trello: false });
   const [taskUnfinished, setTaskUnfinished] = useState({ todoist: false, trello: false });
@@ -364,8 +365,12 @@ export default function App() {
         </span><button className="sign-out" onClick={logout} disabled={anyBusy}>Sign out</button></div>
       </header>
 
-      <nav className="home-tabs" aria-label="Home sections">{([['chat', 'Chat'], ['todoist', 'My routines'], ['trello', 'Home board'], ['calendar', 'Calendar'], ['devices', 'Devices']] as const).map(([id, label]) => <button key={id} aria-current={screen === id ? 'page' : undefined} disabled={anyBusy} onClick={() => { if (id !== "chat") { chatRequest.current?.abort(); setMessages(current => current.filter(m => !m.calendar)); } setScreen(id); if (id === 'todoist' || id === 'trello') setVisited(current => current.includes(id) ? current : [...current, id]); }}>{label}</button>)}</nav>
+      <nav className={identity.capabilities?.finance ? "home-tabs has-finance" : "home-tabs"} aria-label="Home sections">{([['chat', 'Chat'], ['todoist', 'My routines'], ['trello', 'Home board'], ['calendar', 'Calendar'], ['devices', 'Devices'], ['finance', 'Finance']] as const).filter(([id]) => id !== 'finance' || identity.capabilities?.finance).map(([id, label]) => <button key={id} aria-current={screen === id ? 'page' : undefined} disabled={anyBusy} onClick={() => { if (id !== "chat") { chatRequest.current?.abort(); setMessages(current => current.filter(m => !m.calendar)); } setScreen(id); if (id === 'todoist' || id === 'trello') setVisited(current => current.includes(id) ? current : [...current, id]); }}>{label}</button>)}</nav>
 
+      {screen === 'finance' && identity.capabilities?.finance && <div className="section-panel">
+        <FinanceWorkspace key={sessionEpoch} headers={requestHeaders} canPreview={!!identity.capabilities.finance_preview}
+          onExpired={() => { if (epoch.current === sessionEpoch) sessionEnded(); }} />
+      </div>}
       {screen === 'calendar' && <div className="section-panel">{identity.capabilities?.icloud_shared && <ICloudEvents key={"icloud-" + sessionEpoch} manage={Boolean(identity.capabilities.icloud)} now={now} headers={requestHeaders} onBusy={setCalendarBusy} />}<CalendarWorkspace key={sessionEpoch} requestKey={String(sessionEpoch)} view={sourceHttp.view} read={sourceHttp.read} onReauthenticate={() => { if (epoch.current === sessionEpoch) sessionEnded(); }} /></div>}
       {screen === 'devices' && <div className="section-panel"><DevicesWorkspace key={sessionEpoch} requestKey={String(sessionEpoch)} view={deviceHttp.view} read={deviceHttp.read} onReauthenticate={() => { if (epoch.current === sessionEpoch && currentDeviceEntry && deviceEntry.current === currentDeviceEntry) sessionEnded(); }} /></div>}
 

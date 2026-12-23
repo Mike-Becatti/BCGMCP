@@ -8,6 +8,10 @@ from uuid import uuid4
 
 from jsonschema import Draft202012Validator
 
+from home_mcp_server.finance.contract import (
+    AMOUNT, BASE, DASHBOARD, INTEGER, INPUTS as READ_INPUTS, OUTPUTS as READ_OUTPUTS,
+    PREVIEW, PURCHASE, QUOTE, REVIEW_REASONS, REVISION, closed,
+)
 from home_mcp_server.integrations.finance.calculation import Expense, calculate, preview_purchase
 from home_mcp_server.security import (
     Action, DescriptorRegistry, PolicyEngine, PolicyRule, PolicySecurityKernel, PolicySnapshot,
@@ -18,47 +22,22 @@ from .test_calculation import repair_period
 
 
 NOW = datetime(2026, 5, 10, 16, tzinfo=timezone.utc)
-DASHBOARD = "finance_dashboard"
-PREVIEW = "finance_preview_purchase"
 PREPARE = "finance_prepare_change"
 CONFIRM = "finance_confirm_change"
-REVIEW_REASONS = ("missing_payroll", "period_expired", "stale_input", "incomplete_input",
-                  "ambiguous_match", "unresolved_expense")
 ERRORS = ("access_denied", "invalid_input", "revision_changed", "review_required",
           "proposal_expired", "approval_required")
 
 
-def closed(**fields):
-    return {"type": "object", "properties": fields, "required": list(fields),
-            "additionalProperties": False}
-
-
-INTEGER = {"type": "integer"}
-NULLABLE = {"type": ["integer", "null"]}
-REVISION = {"type": "integer", "minimum": 1}
-AMOUNT = {"type": "integer", "minimum": 1, "maximum": 2**53 - 1}
 LABEL = {"type": "string", "minLength": 1, "maxLength": 80, "pattern": r"^[^\x00-\x1f\x7f]+$"}
 ID = {"type": "string", "pattern": "^[a-z0-9-]{1,64}$"}
-CURRENCY = {"type": "string", "const": "USD"}
 KIND = {"type": "string", "const": "add_pending"}
-BASE = dict(version={"const": 1}, revision=REVISION, currency=CURRENCY)
-SUMMARY = dict(**BASE, status={"enum": ["available", "shortfall", "review"]},
-               reasons={"type": "array", "items": {"enum": list(REVIEW_REASONS)}, "uniqueItems": True})
-QUOTE = dict(**SUMMARY, before=NULLABLE, after=NULLABLE)
-PURCHASE = dict(revision=REVISION, currency=CURRENCY, amount=AMOUNT)
-DATE = {"type": "string", "format": "date"}
 INPUTS = {
-    DASHBOARD: closed(),
-    PREVIEW: closed(**PURCHASE),
+    DASHBOARD: READ_INPUTS[DASHBOARD], PREVIEW: READ_INPUTS[PREVIEW],
     PREPARE: closed(**PURCHASE, kind=KIND, label=LABEL),
     CONFIRM: closed(revision=REVISION, proposal_id=ID),
 }
 OUTPUTS = {
-    DASHBOARD: closed(**SUMMARY, as_of=DATE, next_payday=DATE, days_remaining=INTEGER,
-                      remainder=NULLABLE, breakdown=closed(
-                          net_pay=NULLABLE, adjustments=INTEGER, protected=INTEGER,
-                          uncovered_posted=INTEGER, uncovered_pending=INTEGER, remaining_essentials=INTEGER)),
-    PREVIEW: closed(**QUOTE),
+    DASHBOARD: READ_OUTPUTS[DASHBOARD], PREVIEW: READ_OUTPUTS[PREVIEW],
     PREPARE: closed(**QUOTE, kind=KIND, label=LABEL, amount=AMOUNT, proposal_id=ID,
                     expires_at={"type": "string", "format": "date-time"}),
     CONFIRM: closed(**BASE, kind=KIND, receipt_id=ID, status={"const": "applied"}, remainder=INTEGER),

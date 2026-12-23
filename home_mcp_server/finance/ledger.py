@@ -224,6 +224,18 @@ class Ledger:
             period, _ = self._current(db, state, _day(payday), as_of)
             return Snapshot(state["revision"], state["checkpoint"], state["last_success"], period, calculate(period))
 
+    def current_snapshot(self, as_of: date) -> Snapshot | None:
+        """Select and read the only open period in the same transaction."""
+        with self._session() as (db, state):
+            row = db.execute("""SELECT p.payday FROM periods p LEFT JOIN statements s
+                                USING(household,payday) WHERE household=? AND p.payday<=?
+                                AND s.revision IS NULL ORDER BY p.payday DESC LIMIT 1""",
+                             (self.household, _day(as_of))).fetchone()
+            if not row:
+                return None
+            period, _ = self._current(db, state, row["payday"], as_of)
+            return Snapshot(state["revision"], state["checkpoint"], state["last_success"], period, calculate(period))
+
     def match(self, pending_id: str, entry_id: str, *, actor: str, revision: int, now: datetime):
         """A trusted caller explicitly selects a posted entry, never an amount-only auto-match."""
         with self._session(write=True) as (db, state):

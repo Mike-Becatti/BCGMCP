@@ -10,11 +10,15 @@ and in-memory state. Both adults' live ChatGPT access remains unverified.
 
 **Milestone 3 adds a [local SQLite ledger](local-ledger.md).** It accepts synthetic
 fixtures, persists reviewed purchases and period statements, and supports recovery
-without either client. Live imports, shared finance tools and the dashboard remain planned.
+without either client.
 
 **Milestone 4 exercises [private YNAB reads](../ynab/finance-reads.md) with fixtures.**
 The owner-side importer handles account, transaction and scheduled transaction
 updates. It has no live transport and adds no MCP tools.
+
+**Milestone 5 adds a [read-only dashboard](dashboard.md).** A dedicated MCP
+broker serves the same versioned figures to authorized callers and an optional
+family workspace. Both remain off by default. Human review is pending.
 
 Run the 11 acceptance scenarios and additional checks from the repository root.
 

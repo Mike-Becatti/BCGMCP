@@ -37,6 +37,9 @@ Extend the isolated owner-side client behind mocked transports. Verify scoping, 
 
 ## 5. Shared service and first dashboard
 
+See the [dashboard guide](dashboard.md) for the read-only service, parity tests,
+phone checks and remaining household review.
+
 Expose authorized dashboard, explanation and preview through MCP first. Add the corresponding optional FastAPI and React workspace with the same versioned responses. Include a stale state and pending review. Test phone layouts, authorization and logout. Have both adults check that the repair example and spending breakdown are understandable.
 
 ## 6. Complete local workflows

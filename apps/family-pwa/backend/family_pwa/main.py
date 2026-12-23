@@ -22,6 +22,7 @@ from .chat import (
     ToolExecutionFailed,
     ToolOutcomeAmbiguous,
 )
+from . import finance
 from .calendar_chat import ask_calendar
 from .source_reads import _identity
 from .config import Settings
@@ -124,9 +125,14 @@ def create_app(
     database: Database | None = None,
     security: SecurityGateway | None = None,
     mcp: Any = None,
+    finance_mcp: Any = None,
     model: Any = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
+    if settings.mode != "chat" or settings.tool_access != "canonical":
+        finance_mcp = None
+    if finance_mcp is not None and finance_mcp is mcp:
+        raise ValueError("Use a dedicated finance peer.")
     if settings.google_reads not in {'off', 'read-only'}:
         raise ValueError('HOME_MCP_GOOGLE_READS must be off or read-only.')
     if settings.ha_reads not in {'off', 'read-only'}:
@@ -161,6 +167,9 @@ def create_app(
         close = getattr(mcp, "close", None)
         if close:
             await close()
+        close_finance = getattr(finance_mcp, "close", None)
+        if close_finance:
+            await close_finance()
 
     app = FastAPI(title="BCG Home Family PWA", version="0.1.0", lifespan=lifespan)
     app.state.settings = settings
@@ -204,6 +213,24 @@ def create_app(
                 )
         return await call_next(request)
 
+    @app.middleware("http")
+    async def private_responses(request: Request, call_next):
+        path = request.url.path
+        financial = path.startswith("/api/finance/")
+        if not financial and path not in {"/api/me", "/api/auth/session"}:
+            return await call_next(request)
+        try:
+            response = await call_next(request)
+        except Exception:
+            if not financial:
+                raise
+            response = Response(status_code=503)
+        if financial and response.status_code >= 400:
+            # In particular, never reflect rejected request values from FastAPI validation.
+            response = JSONResponse({"detail": "Finance request failed."}, status_code=response.status_code)
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
+
     def security_request(request: Request) -> Request:
         return request.scope.get("family_pwa.security_request", request)
 
@@ -245,10 +272,11 @@ def create_app(
         return (settings.mode == "chat" and settings.tool_access == "canonical"
                 and getattr(security, "can_manage_icloud", lambda _: False)(actor) is True)
 
-    def identity_response(actor: Actor) -> dict[str, Any]:
+    async def identity_response(actor: Actor) -> dict[str, Any]:
         return {
             "login": actor.login, "display_name": actor.display_name, "role": actor.role,
             "capabilities": {"chat": settings.mode != "login-only", "tools": settings.mode != "login-only",
+                             **await finance.capabilities(finance_mcp, actor),
                              **({"icloud_shared": True} if icloud_enabled() else {}),
                              **({"icloud": True} if can_manage_icloud(actor) else {})},
         }
@@ -322,11 +350,11 @@ def create_app(
 
     @app.get("/api/me")
     async def me(actor: Actor = Depends(current_actor)) -> dict[str, Any]:
-        return identity_response(actor)
+        return await identity_response(actor)
 
     @app.get("/api/auth/session")
     async def auth_session(actor: Actor = Depends(current_actor)) -> dict[str, Any]:
-        return identity_response(actor)
+        return await identity_response(actor)
 
     @app.post("/api/auth/request-code", dependencies=[Depends(mutation_guard)])
     async def request_code(body: LoginRequest, request: Request) -> dict[str, str]:
@@ -414,6 +442,25 @@ def create_app(
         names = [key for key, _ in request.query_params.multi_items()]
         if set(names) - allowed or len(names) != len(set(names)):
             raise HTTPException(422, 'Invalid source read parameters.')
+
+    @app.get("/api/finance/dashboard", dependencies=[Depends(source_cookie)])
+    async def finance_dashboard(request: Request, actor: Actor = Depends(current_actor)) -> finance.Dashboard:
+        source_query(request, set())
+        return await finance.read(finance_mcp, actor, lambda: current_actor(request), finance.DASHBOARD, {})
+
+    @app.get("/api/finance/explain", dependencies=[Depends(source_cookie)])
+    async def finance_explain(request: Request, revision: int = Query(ge=1, le=finance.MAX_SAFE),
+                              actor: Actor = Depends(current_actor)) -> finance.Explanation:
+        source_query(request, {"revision"})
+        return await finance.read(finance_mcp, actor, lambda: current_actor(request), finance.EXPLAIN,
+                                  {"revision": revision})
+
+    @app.post("/api/finance/preview", dependencies=[Depends(source_cookie), Depends(mutation_guard)])
+    async def finance_preview(request: Request, body: finance.Purchase,
+                              actor: Actor = Depends(current_actor)) -> finance.Quote:
+        source_query(request, set())
+        return await finance.read(finance_mcp, actor, lambda: current_actor(request), finance.PREVIEW,
+                                  body.model_dump())
 
     @app.get("/api/icloud/events", response_model=OwnerDay, dependencies=[Depends(source_cookie)])
     async def icloud_events(day: date, request: Request, response: Response,

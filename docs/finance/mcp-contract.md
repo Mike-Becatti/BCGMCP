@@ -127,7 +127,7 @@ dependencies. The explicit probe stays out of default unittest discovery.
 $envDir = Join-Path $env:TEMP ("finance-mcp-" + [guid]::NewGuid())
 python -I -m venv $envDir
 $py = Join-Path $envDir 'Scripts/python.exe'
-& $py -I -m pip install --only-binary=:all: mcp==1.30.0 jsonschema==4.26.0 httpx==0.29.0
+& $py -I -m pip install --only-binary=:all: mcp==1.30.0 jsonschema==4.26.0 httpx==0.29.0 tzdata==2026.6
 & $py -B -W error -m unittest tests.integrations.finance.mcp_probe -v
 ```
 

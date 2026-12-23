@@ -1,0 +1,34 @@
+.finance {
+  max-width: 640px; margin: auto; padding: 12px clamp(12px, 4vw, 24px) 36px;
+  color: #173f31; font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.finance header, .fin-period, .finance dl div {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+}
+.finance header { align-items: center; margin-bottom: 10px; }
+.finance h2 { font: 500 1.65rem Georgia, serif; margin: 0; }
+.finance button { min-height: 44px; padding: 0 14px; border-radius: 12px; border: 1px solid #bdcbbf; background: #fffefa; color: inherit; }
+.finance p, .finance dl { margin: 0; line-height: 1.45; }
+.finance h3, .finance h4 { margin: 0 0 8px; font-size: 1.04rem; }
+.fin-balance, .fin-card { padding: 18px; border-radius: 18px; margin-bottom: 12px; }
+.fin-balance { background: #173f31; color: #fffefa; }
+.fin-period { font-size: .86rem; font-weight: 600; color: #f3d4a5; margin-bottom: 8px; }
+.fin-balance strong { font: 500 clamp(2.25rem, 11vw, 3.3rem) Georgia, serif; }
+.fin-balance small { display: block; color: #d2e1d8; margin-top: 12px; }
+.fin-balance.shortfall { background: #793e31; }
+.fin-balance.review { background: #f9e8c6; color: #613e14; }
+.fin-balance.review :is(small, .fin-period) { color: inherit; }
+.fin-balance.review h3 { font-size: 1.3rem; }
+.fin-balance.review p { margin-top: 6px; }
+.fin-card { background: #fffefa; border: 1px solid #d8ddd4; font-size: .94rem; }
+.fin-card dl div { border-bottom: 1px solid #e3e7df; padding: 7px 0; }
+.fin-card dd { margin: 0; font-weight: 600; text-align: right; }
+.fin-card p { font-size: .9rem; color: #42574b; }
+.fin-card .fin-note { background: #eef3ed; border-left: 3px solid #65856b; margin-top: 14px; padding: 10px 12px; }
+.fin-card h4 { margin: 16px 0 4px; font-size: .94rem; }
+.fin-card input { display: block; width: 100%; min-height: 46px; margin: 6px 0 10px; border-radius: 10px; padding: 10px; border: 1px solid #91a599; }
+@media (max-width: 639px) {
+  .home-tabs.has-finance { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2px; padding: 6px; }
+  .home-tabs.has-finance button { font-size: .84rem; padding: 2px; }
+  .fin-card, .fin-balance { padding: 15px; }
+}

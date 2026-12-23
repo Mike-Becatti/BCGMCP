@@ -7,6 +7,7 @@ from datetime import timedelta
 import json
 from pathlib import Path
 import secrets
+from tempfile import TemporaryDirectory
 import unittest
 from uuid import uuid4
 
@@ -18,6 +19,11 @@ from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.requests import Request
 from starlette.responses import Response
+
+from home_mcp_server.finance.broker import mcp_server
+from home_mcp_server.finance.contract import EXPLAIN
+from home_mcp_server.finance.peer import FinancePeer
+from .test_broker import Household
 
 from .contract_probe import (
     CONFIRM, DASHBOARD, DESCRIPTIONS, INPUTS, NOW, OUTPUTS, PREPARE, PREVIEW,
@@ -34,8 +40,11 @@ URL = "https://finance.invalid/mcp"
 class ProbeEndpoint:
     """In-process Streamable HTTP with synthetic bearer sessions and no socket."""
 
-    def __init__(self, ledger):
+    def __init__(self, ledger, *, server=None):
         self.sessions = {}
+        if server is not None:
+            self.manager = StreamableHTTPSessionManager(server, json_response=True, stateless=True)
+            return
         server = Server("finance-synthetic")
         self.manager = StreamableHTTPSessionManager(server, json_response=True, stateless=True)
 
@@ -83,6 +92,41 @@ class ProbeEndpoint:
 
 
 class TransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_real_ledger_over_streamable_http(self):
+        with TemporaryDirectory() as tmp:
+            home = Household(tmp)
+            home.start()
+            server = mcp_server(home.broker, lambda ctx: ctx.request.scope["actor"])
+            endpoint = ProbeEndpoint(None, server=server)
+            peer = FinancePeer(URL, transport=httpx.ASGITransport(app=endpoint))
+            async with endpoint.manager.run():
+                for adult in home.adults:
+                    envelope = home.sign(adult)
+                    endpoint.sessions["Bearer " + envelope] = envelope
+                    self.assertEqual({t["name"] for t in await peer.list_tools(envelope)},
+                                     {DASHBOARD, EXPLAIN, PREVIEW})
+                    async with endpoint.client(envelope) as client:
+                        tools = (await client.list_tools()).tools
+                        self.assertEqual({t.name for t in tools}, {DASHBOARD, EXPLAIN, PREVIEW})
+                        for tool in tools:
+                            self.assertTrue(tool.annotations.readOnlyHint)
+                            args = {} if tool.name == DASHBOARD else {"revision": 2}
+                            if tool.name == PREVIEW:
+                                args.update(currency="USD", amount=100000)
+                            response = await client.call_tool(tool.name, args)
+                            self.assertFalse(response.isError)
+                            Draft202012Validator(tool.outputSchema).validate(response.structuredContent)
+                            expected = await home.broker.call_tool(tool.name, args, home.sign(adult))
+                            self.assertEqual(response.structuredContent, expected["structuredContent"])
+                            via_peer = await peer.call_tool(tool.name, args, envelope)
+                            self.assertEqual(via_peer["structuredContent"], expected["structuredContent"])
+                        denied = await client.call_tool(DASHBOARD, {"actor": "untrusted"})
+                        self.assertEqual(json.loads(denied.content[0].text), {"error": "invalid_input"})
+                async with endpoint.client("invalid") as client:
+                    self.assertEqual((await client.list_tools()).tools, [])
+                    self.assertTrue((await client.call_tool(DASHBOARD, {})).isError)
+            self.assertEqual(home.ledger.revision, 2)
+
     async def test_discover_read_preview_prepare_confirm_reconnect(self):
         for schema in (*INPUTS.values(), *OUTPUTS.values()):
             Draft202012Validator.check_schema(schema)

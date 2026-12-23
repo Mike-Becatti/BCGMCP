@@ -1,1 +1,1 @@
-"""Private local finance service. No MCP tools or provider connections."""
+"""Private local finance service. No implicit tool registration or provider connections."""
