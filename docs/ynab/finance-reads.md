@@ -1,5 +1,8 @@
 # Private YNAB reads with synthetic fixtures
 
+This guide covers Milestone 4. For the separate opt-in live transport and
+automatic worker, see [Milestone 8](finance-sync.md).
+
 Milestone 4 connects a [fixture reader](../../home_mcp_server/integrations/ynab/finance_reads.py)
 to the [local ledger](../finance/local-ledger.md) through an
 [owner-side importer](../../home_mcp_server/integrations/ynab/finance_import.py).

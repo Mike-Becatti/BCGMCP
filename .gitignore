@@ -7,6 +7,9 @@ node_modules/
 .mcp-auth/
 /.codex-attachments/
 finance.sqlite3*
+finance-sync.sqlite3*
+finance-sync.private.json
+finance-selection*.json
 *.bcgfinance
 finance-pilot.private.json
 finance-inventory*.json

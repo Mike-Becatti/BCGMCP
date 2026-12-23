@@ -81,6 +81,11 @@ class Ledger:
         with self._session() as (_, state):
             return state["revision"]
 
+    @property
+    def needs_full_refresh(self):
+        with self._session() as (_, state):
+            return bool(state["stale"]) or state["checkpoint"] is None
+
     @staticmethod
     def _check(state, revision):
         if integer(revision) != state["revision"]:
@@ -93,8 +98,8 @@ class Ledger:
                    (self.household, revision, _utc(now), identifier(actor), operation, reference))
         return revision
 
-    def import_batch(self, batch: Batch, *, now: datetime) -> int:
-        """Commit the entire fixture and checkpoint together, or neither."""
+    def import_batch(self, batch: Batch, *, now: datetime, verified_refresh: bool = False) -> int:
+        """Publish atomically. A replay alone is not evidence of a fresh provider read."""
         if (batch.household, batch.source, batch.plan, batch.currency) != self.scope:
             raise ValueError("scope_mismatch")
         fingerprint = digest([batch.previous, [e.record() for e in sorted(batch.entries, key=lambda e: e.key)]])
@@ -102,6 +107,9 @@ class Ledger:
             checkpoint = state["checkpoint"]
             if batch.checkpoint == checkpoint:
                 if state["batch_digest"] == fingerprint and not state["stale"]:
+                    if verified_refresh and batch.previous is None:
+                        db.execute("UPDATE source_state SET last_success=? WHERE household=? AND last_success<?",
+                                   (_utc(now), self.household, _utc(now)))
                     return state["revision"]
                 if not state["stale"] or batch.previous is not None:
                     raise ValueError("checkpoint_conflict")

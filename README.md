@@ -92,6 +92,8 @@ per-user authorization exists. Trello/Todoist write settings never enable YNAB w
 
 The [household finance calculator](docs/finance/README.md) supports offline
 paycheck planning and purchase previews. It adds no tools or permissions to either profile.
+The separate [owner-only finance worker](docs/ynab/finance-sync.md) can import a locked
+USD plan on a schedule. It defaults to off and requires private configuration.
 
 ## Startup profiles
 

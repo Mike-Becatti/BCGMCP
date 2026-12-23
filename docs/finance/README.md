@@ -14,7 +14,7 @@ without either client.
 
 **Milestone 4 exercises [private YNAB reads](../ynab/finance-reads.md) with fixtures.**
 The owner-side importer handles account, transaction and scheduled transaction
-updates. It has no live transport and adds no MCP tools.
+updates. This fixture path adds no MCP tools.
 
 **Milestone 5 adds a [read-only dashboard](dashboard.md).** A dedicated MCP
 broker serves the same versioned figures to authorized callers and an optional
@@ -28,6 +28,11 @@ deferrals, goals and close. No production grants or live workflows are enabled.
 records the opt-in service, synthetic two-period comparison, restore and
 rollback checks. Keep the PWA. Household review, the live YNAB comparison
 and both adults' independent ChatGPT workflows remain open.
+
+**Milestone 8 adds [live pilot preparation and automatic YNAB sync](../ynab/finance-sync.md).**
+The optional owner worker can list private setup choices, read one locked USD
+plan and refresh a dedicated ledger. The private service can open the verified
+ledger without an owner credential. Live imports, sharing and deployment remain off.
 
 Run the 11 acceptance scenarios and additional checks from the repository root.
 

@@ -2,18 +2,21 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
+import sqlite3
 from uuid import UUID
 
 from ..security.factories import DurableContextVerifier
 from ..security.policy import PolicySnapshot, RuleEffect
 from .broker import FinanceBroker, mcp_server
+from .ledger import Ledger
 from .reconcile import digest
+from .storage import APPLICATION_ID, MIGRATIONS
 
 
 @dataclass(frozen=True, repr=False)
@@ -57,7 +60,27 @@ def load_config(path: Path) -> PilotConfig | None:
         raise ValueError("invalid_pilot_configuration") from None
 
 
-def create_pilot(config_path: Path, *, ledger, verifier, policy, approvals=None,
+def _synced_ledger(path: Path, config: PilotConfig) -> Ledger:
+    """Bind an existing, successfully imported ledger without loading owner settings."""
+    if not path.is_absolute() or path.is_symlink() or not path.is_file():
+        raise ValueError("missing_sync_ledger")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        if (db.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID or
+                db.execute("PRAGMA user_version").fetchone()[0] != len(MIGRATIONS)):
+            raise ValueError("unsupported_sync_ledger")
+        rows = db.execute("""SELECT household,source,plan,currency FROM source_state
+                             WHERE checkpoint IS NOT NULL AND last_success IS NOT NULL""").fetchall()
+    if len(rows) != 1 or digest(rows[0]) != config.scope_digest:
+        raise ValueError("pilot_binding_mismatch")
+    household, source, plan, currency = rows[0]
+    if (household != str(config.household) or currency != "USD"
+            or not re.fullmatch(r"ynab-live:[a-f0-9]{64}", source)):
+        raise ValueError("pilot_binding_mismatch")
+    return Ledger(path, household=household, source=source, plan=plan, currency=currency)
+
+
+def create_pilot(config_path: Path, *, ledger: Ledger | Path, verifier, policy, approvals=None,
                  clock=lambda: datetime.now(timezone.utc)):
     """Mount only behind a private HTTPS ingress that strips client identity headers.
 
@@ -67,6 +90,8 @@ def create_pilot(config_path: Path, *, ledger, verifier, policy, approvals=None,
     config = load_config(config_path)
     if not config:
         return None
+    if isinstance(ledger, Path):
+        ledger = _synced_ledger(ledger, config)
 
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
     from starlette.applications import Starlette

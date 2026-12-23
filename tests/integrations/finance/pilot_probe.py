@@ -77,14 +77,15 @@ class PilotDrill(unittest.IsolatedAsyncioTestCase):
     def write(self, **updates):
         self.switch.write_text(json.dumps({**self.config, **updates}), encoding="utf-8")
 
-    def app(self, *, changes=True):
-        return create_pilot(self.switch, ledger=self.home.ledger, verifier=self.verifier,
+    def app(self, *, changes=True, from_disk=False):
+        ledger = self.home.ledger.path if from_disk else self.home.ledger
+        return create_pilot(self.switch, ledger=ledger, verifier=self.verifier,
                             policy=lambda: PolicySnapshot.create(1, self.home.rules),
                             approvals=self.home.approvals if changes else None, clock=lambda: self.home.now)
 
     @asynccontextmanager
-    async def connected(self, *, changes=True):
-        app = self.app(changes=changes)
+    async def connected(self, *, changes=True, from_disk=False):
+        app = self.app(changes=changes, from_disk=from_disk)
         async with app.router.lifespan_context(app):
             self.transport = httpx.ASGITransport(app=app)
             self.peer = FinancePeer(URL, transport=self.transport)
@@ -253,6 +254,58 @@ class PilotDrill(unittest.IsolatedAsyncioTestCase):
             reader = YnabFinanceClient("plan-1", SETTINGS, wire)
             FinanceImporter(reader, self.home.ledger, self.rules).refresh(now=self.home.now)
             self.assertEqual(wire.call_count, 3)
+
+    async def test_synced_ledger_first_paycheck_and_read_only_refresh(self):
+        from home_mcp_server.integrations.ynab.finance_sync import SyncWorker, load_config
+        from tests.integrations.ynab.test_finance_sync import Response, settings
+
+        sync = self.root / "sync.json"
+        sync.write_text(json.dumps(dict(mode="read-only", household=self.home.ledger.household, plan="plan-1",
+                                        since=FIRST.isoformat(), accounts=["checking"], expense_categories=["optional"],
+                                        payroll=[], payroll_payees=["employer"], coverage={}, forecasts={},
+                                        interval_minutes=15)), encoding="utf-8")
+        env = dict(HOME_MCP_PROFILE="owner", HOME_MCP_YNAB_SCOPE_FILE=SCOPE, HOME_MCP_FINANCE_SYNC="read-only")
+        with patch.dict(os.environ, env, clear=True):
+            config = load_config(sync)
+            worker = SyncWorker(sync, self.root, config, clock=lambda: self.home.now)
+        self.home.ledger = worker.ledger
+        self.config.update(scope_digest=config.binding)
+        self.write()
+        with self.assertRaises(ValueError):
+            self.app(from_disk=True)  # Never attach a ledger before the first import.
+
+        opener = Mock()
+        def tick(*responses):
+            opener.open.side_effect = [Response(*r) for r in responses]
+            with patch.dict(os.environ, env, clear=True), \
+                    patch("home_mcp_server.integrations.ynab.client.configured_pat", return_value="mock-token"), \
+                    patch("home_mcp_server.integrations.ynab.finance_reads.build_opener", return_value=opener):
+                return worker.tick().status
+
+        pay = transaction("pay", 3000000, date=FIRST.isoformat(), category_id=None, payee_id="employer")
+        self.assertEqual(tick(settings(), page("accounts", 1, account()), page("transactions", 1, pay),
+                              page("scheduled_transactions", 1)), "synced")
+        self.write(scope_digest="0" * 64)
+        with self.assertRaises(ValueError):
+            self.app(from_disk=True)
+        self.write()
+        async with self.connected(from_disk=True):
+            plan = await self.call(self.a, flow.PLAN)
+            self.assertEqual(plan["payroll"], [dict(payday=FIRST.isoformat(), net_pay=3000000)])
+            await self.change(self.a, dict(kind="open_period", **plan["payroll"][0], next_payday=NEXT.isoformat(),
+                                           adjustments=0, opening_reserves=[], protected=[dict(key="bills", amount=1800000)],
+                                           essentials=[dict(key="food", amount=600000)], allowances=[]))
+        self.write(mode="read-only")
+        async with self.connected(changes=False, from_disk=True):
+            self.assertEqual((await self.call(self.b, DASHBOARD))["remainder"], 600000)
+            self.assertEqual(await self.status(self.home.sign(self.denied)), 403)
+            self.home.now += timedelta(minutes=15)
+            self.assertEqual(tick(settings(), page("accounts", 2), page("transactions", 2, transaction()),
+                                  page("scheduled_transactions", 2)), "synced")
+            self.assertEqual((await self.call(self.a, DASHBOARD))["remainder"], 520000)
+            self.home.now += timedelta(minutes=15)
+            self.assertEqual(tick((503, b"")), "refresh_failed")
+            self.assertIsNone((await self.call(self.b, DASHBOARD))["remainder"])
 
     async def test_two_periods_without_pwa(self):
         self.assertFalse(any(k == "family_pwa" or k.startswith("family_pwa.") for k in sys.modules))

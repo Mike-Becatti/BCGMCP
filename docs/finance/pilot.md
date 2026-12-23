@@ -84,9 +84,9 @@ pilot, the strict JSON object replaces the off file and requires every field.
 
 1. Prepare a separate private service account with access to the finance ledger
    and its SQLite sidecars. Give the PWA only its dedicated `FinancePeer`.
-   Keep provider credentials confined to the owner importer. The existing
-   importer is fixture-only. A live importer and durable private refresh
-   scheduler require separate implementation and verification.
+   Keep provider credentials confined to the [Milestone 8 owner worker](../ynab/finance-sync.md).
+   The private service can take an absolute path to the synced ledger in
+   the `ledger` parameter. Verify the scope digest independently before use.
 2. Keep the pilot behind a trusted private HTTPS boundary. Route only POST
    `/mcp` at the configured host. Reject direct public access. Remove
    untrusted forwarding, authorization and approval headers at the external

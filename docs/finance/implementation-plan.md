@@ -56,6 +56,18 @@ acceptance requirements and the current decision to retain the PWA.
 
 Prepare opt-in deployment, least-privilege configuration, rollback, backup and restore drills. Confirm private household inputs before live acceptance. Compare against YNAB over two proposed pay periods. Resolve discrepancies. Demonstrate the full ChatGPT-only retirement test before deciding whether to disable the PWA. Keep unresolved capabilities visible.
 
+## 8. Live pilot enablement
+
+The [owner sync guide](../ynab/finance-sync.md) covers private setup, a GET-only
+YNAB transport, scheduled updates, failure handling and binding the imported
+ledger to the pilot. Verify the first paycheck through the existing signed
+approval workflow. Test edit, deletion, unchanged data, downtime, cooldown,
+restart and dashboard suppression with synthetic inputs.
+
+Live acceptance still requires approval of the plan, storage, mappings and
+household rules. Verify actual deployment, grants, recovery and two consecutive
+periods using the Milestone 7 checklist. Keep the PWA available.
+
 ## Optional prompt for a future implementation session
 
 > Read docs/finance/README.md and implementation-plan.md. Inspect the current diff, completed tests and prior milestone evidence. Implement the next incomplete milestone within the existing architecture. Preserve family YNAB isolation and MCP parity. Use synthetic fixtures. Report changed files, commands, results, open decisions and anything requiring a live environment. Avoid unrelated edits or deployment.
