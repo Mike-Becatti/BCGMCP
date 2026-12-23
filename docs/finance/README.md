@@ -24,6 +24,11 @@ family workspace. Both remain off by default. Human review is pending.
 plan and history view shares MCP operations for payday, obligations, spending,
 deferrals, goals and close. No production grants or live workflows are enabled.
 
+**Milestone 7 is in rehearsal.** The [pilot and recovery guide](pilot.md)
+records the opt-in service, synthetic two-period comparison, restore and
+rollback checks. Keep the PWA. Household review, the live YNAB comparison
+and both adults' independent ChatGPT workflows remain open.
+
 Run the 11 acceptance scenarios and additional checks from the repository root.
 
 ```sh

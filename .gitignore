@@ -7,6 +7,10 @@ node_modules/
 .mcp-auth/
 /.codex-attachments/
 finance.sqlite3*
+*.bcgfinance
+finance-pilot.private.json
+finance-inventory*.json
+finance-backup.key
 .pnpm-store/
 build/
 *.egg-info/

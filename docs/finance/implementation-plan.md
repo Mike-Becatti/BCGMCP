@@ -51,6 +51,9 @@ Deliver paired MCP and PWA support for payday, obligations, pending purchases, t
 
 ## 7. Pilot and retirement decision
 
+See the [pilot and recovery guide](pilot.md) for rehearsal evidence, live
+acceptance requirements and the current decision to retain the PWA.
+
 Prepare opt-in deployment, least-privilege configuration, rollback, backup and restore drills. Confirm private household inputs before live acceptance. Compare against YNAB over two proposed pay periods. Resolve discrepancies. Demonstrate the full ChatGPT-only retirement test before deciding whether to disable the PWA. Keep unresolved capabilities visible.
 
 ## Optional prompt for a future implementation session

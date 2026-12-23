@@ -83,10 +83,10 @@ watermark, and marks the result stale. It publishes to a new path only. Check
 the binding on reopen and refresh from a complete trusted fixture. The test
 also exercises failure before publication and a retry with the wrong actor.
 
-This is a local test store. Its actor check assumes trusted callers. A live
-broker must verify current grants and independent human approval before calls
-or receipt replay. Production file protection, authenticated backups and
-restore drills remain outstanding. The PWA backup and restore utilities do
-not include this database. Versioned category mapping, recurring obligation
-rules, deferrals and a correction resolution UI belong to subsequent workflows.
+The ledger's actor check assumes trusted callers. The [workflow broker](workflows.md)
+checks grants and independent approval. The [pilot drill](pilot.md) exercises
+authenticated backup and restore with temporary files. Production file protection
+and recovery remain unverified. The PWA backup and restore utilities do not
+include this database. Versioned category mapping, recurring obligation rules
+and a correction resolution UI remain open.
 No YNAB connector, MCP profile or PWA route was changed for this milestone.
