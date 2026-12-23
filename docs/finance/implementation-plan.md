@@ -1,0 +1,43 @@
+# Delivery sequence
+
+Use small reviewable changes. This directory contains planning material only. No live financial data is needed to develop the first usable prototype.
+
+## 1. Pure paycheck calculation
+
+Create home_mcp_server/integrations/finance/ with a small typed domain model and pure calculation and preview functions. Add tests/integrations/finance/test_calculation.py and package markers as appropriate. Use the Python 3.10+ standard library and unittest. Follow [calculation rules](calculation-rules.md) and implement A1–A11 in [acceptance tests](acceptance-tests.md). Inputs are already normalized and explicitly attributed. Keep I/O, credentials, clocks, network, database, UI and tool registration out of this change.
+
+Run from the repo root:
+
+    python -B -W error -m unittest tests.integrations.finance.test_calculation -v
+    git diff --check
+    git status --short
+
+Report every test run and the 600 → 250 → 150 preview case. Include new files in the review. Keep this milestone offline and local, with no changes to either MCP profile.
+
+## 2. MCP feasibility and contracts
+
+Define JSON input/output examples and stable reason codes for dashboard, purchase preview and a local pending purchase with review and confirmation. Map existing canonical security services and model verified per-user access. Run the synthetic capability check in [MCP parity](mcp-parity.md) before relying on an external client. Record verified, deferred and unavailable capabilities separately.
+
+## 3. Local ledger
+
+Implement migrations, fixture importer, period snapshots and reconciliation using [the proposed model](architecture.md). Test repeat import, recovery, concurrency, pending matches and closeout. Keep fixtures synthetic. Demonstrate deterministic replay without the PWA.
+
+## 4. Private YNAB reads
+
+Extend the isolated owner-side client behind mocked transports. Verify scoping, signed milliunits, updates, deletion and redacted failures. Run existing YNAB contract and family isolation tests with synthetic configuration. Do not enable live reads as part of this change.
+
+## 5. Shared service and first dashboard
+
+Expose authorized dashboard, explanation and preview through MCP first. Add the corresponding optional FastAPI and React workspace with the same versioned responses. Include a stale state and pending review. Test phone layouts, authorization and logout. Have both adults check that the repair example and spending breakdown are understandable.
+
+## 6. Complete local workflows
+
+Deliver paired MCP and PWA support for payday, obligations, pending purchases, transfers, deferrals, goals, history and close. Add parity cases in the same changes. Confirmations modify local state only. Verify denial, replay, concurrency and cross-client continuity.
+
+## 7. Pilot and retirement decision
+
+Prepare opt-in deployment, least-privilege configuration, rollback, backup and restore drills. Confirm private household inputs before live acceptance. Compare against YNAB over two proposed pay periods. Resolve discrepancies. Demonstrate the full ChatGPT-only retirement test before deciding whether to disable the PWA. Keep unresolved capabilities visible.
+
+## Optional prompt for a future implementation session
+
+> Read docs/finance/README.md and implementation-plan.md. Inspect the current diff, completed tests and prior milestone evidence. Implement the next incomplete milestone within the existing architecture. Preserve family YNAB isolation and MCP parity. Use synthetic fixtures. Report changed files, commands, results, open decisions and anything requiring a live environment. Avoid unrelated edits or deployment.

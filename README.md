@@ -90,6 +90,9 @@ The PAT may have broader account permissions; the MCP integration enforces the p
 and operation restrictions. Financial tools remain personal-only until approved
 per-user authorization exists. Trello/Todoist write settings never enable YNAB writes.
 
+The [household finance proposal](docs/finance/README.md) describes paycheck
+planning and shared budgeting. It adds no tools or permissions to either profile.
+
 ## Startup profiles
 
 | Environment setting | Behavior |
