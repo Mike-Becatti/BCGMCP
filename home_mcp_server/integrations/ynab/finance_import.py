@@ -8,6 +8,7 @@ from ...finance.ledger import Ledger
 from ...finance.reconcile import Batch, Entry, digest, identifier
 from ..finance.calculation import Line
 from .client import UpstreamError
+from .finance_policy import Policy, project
 from .finance_reads import (
     Account, AuthorizationFailed, Collection, LiveFinanceClient, RateLimited, Schedule, Transaction,
     YnabFinanceClient,
@@ -50,10 +51,11 @@ class LiveRules(ImportRules):
     payroll_payees: frozenset[str] = frozenset()
     coverage: tuple[tuple[str, str], ...] = ()
     forecasts: tuple[tuple[str, str], ...] = ()
+    policy: Policy | None = None
 
     def __post_init__(self):
         ImportRules.__post_init__(self)
-        if type(self.payroll_payees) is not frozenset or not (self.payroll or self.payroll_payees):
+        if type(self.payroll_payees) is not frozenset or not (self.payroll or self.payroll_payees or self.policy):
             raise ValueError("Payroll selection required.")
         for key in self.payroll_payees:
             identifier(key)
@@ -66,12 +68,16 @@ class LiveRules(ImportRules):
                 if identifier(category) in categories:
                     raise ValueError("Each category needs exactly one treatment.")
                 categories.add(category)
+        if self.policy is not None:
+            self.policy.validate(self, categories)
 
     @property
     def source(self):
-        return "ynab-live:" + digest([self.since.isoformat(), sorted(self.accounts),
-                                      sorted(self.expense_categories), sorted(self.payroll),
-                                      sorted(self.payroll_payees), sorted(self.coverage), sorted(self.forecasts)])
+        scope = [self.since.isoformat(), sorted(self.accounts), sorted(self.expense_categories),
+                 sorted(self.payroll), sorted(self.payroll_payees), sorted(self.coverage), sorted(self.forecasts)]
+        if self.policy is not None:
+            scope.append(self.policy.binding())
+        return "ynab-live:" + digest(scope)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -143,8 +149,11 @@ class FinanceImporter:
                     or any(tx.account_id not in accounts for tx in snapshot.transactions.rows)
                     or any(item.account_id not in accounts for item in snapshot.schedules.rows)):
                 raise ValueError("Missing account")
-            entries = tuple(entry for tx in snapshot.transactions.rows if tx.account_id in rules.accounts
-                            for entry in _normalize(tx, rules))
+            if isinstance(rules, LiveRules) and rules.policy is not None:
+                entries = project(rules, accounts, snapshot.transactions.rows)
+            else:
+                entries = tuple(entry for tx in snapshot.transactions.rows if tx.account_id in rules.accounts
+                                for entry in _normalize(tx, rules))
             batch = Batch(rules.household, rules.source, rules.plan, "USD",
                           snapshot.transactions.knowledge, entries)
             # Recheck the plan and current owner switch immediately before publication.

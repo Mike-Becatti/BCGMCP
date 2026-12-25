@@ -68,6 +68,15 @@ Live acceptance still requires approval of the plan, storage, mappings and
 household rules. Verify actual deployment, grants, recovery and two consecutive
 periods using the Milestone 7 checklist. Keep the PWA available.
 
+## 9. Household configuration and pilot readiness
+
+See [household rules and two-period rehearsal](household-pilot.md). Verify
+exact deposits, scoped category and account mappings, partial reserve and
+estimate use, business expenses and repayment links, and paired card and loan
+payments. Replay two adjacent periods and compare the debit IDs, amounts and
+signed totals with source records. Keep personal mappings and results private.
+Unconfirmed decisions or discrepancies keep the pilot in review.
+
 ## Optional prompt for a future implementation session
 
 > Read docs/finance/README.md and implementation-plan.md. Inspect the current diff, completed tests and prior milestone evidence. Implement the next incomplete milestone within the existing architecture. Preserve family YNAB isolation and MCP parity. Use synthetic fixtures. Report changed files, commands, results, open decisions and anything requiring a live environment. Avoid unrelated edits or deployment.

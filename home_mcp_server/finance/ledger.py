@@ -214,7 +214,8 @@ class Ledger:
         pending = {p["pending_id"]: p for p in db.execute(
             "SELECT * FROM pending_entries WHERE household=?", (self.household,))}
         matches = dict(db.execute("SELECT pending_id,entry_id FROM matches WHERE household=?", (self.household,)))
-        return reconcile(template, row["payroll_id"], entries, pending, matches)
+        return reconcile(template, row["payroll_id"], entries, pending, matches,
+                         mapped=self.scope[1].startswith("ynab-live:"))
 
     def _has_adjustments(self, db):
         return bool(db.execute("SELECT 1 FROM adjustments WHERE household=? LIMIT 1", (self.household,)).fetchone())

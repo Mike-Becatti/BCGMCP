@@ -18,6 +18,7 @@ from ...finance.ledger import Ledger
 from ...finance.reconcile import digest
 from .client import UpstreamError
 from .finance_import import FinanceImporter, LiveRules
+from .finance_policy import Policy
 from .finance_reads import AuthorizationFailed, LiveFinanceClient, RateLimited, _key, _unique_object, require_live
 from .scope import locked_plan_id
 
@@ -80,9 +81,17 @@ def load_config(path: Path) -> Config | None:
     obj = _read_config(path)
     if obj is None:
         return None
+    return parse_config(obj)
+
+
+def parse_config(obj) -> Config:
     try:
         fields = {"mode", "household", "plan", "since", "accounts", "expense_categories", "payroll",
                   "payroll_payees", "coverage", "forecasts", "interval_minutes"}
+        policy = None
+        if "policy" in obj:
+            fields.add("policy")
+            policy = Policy.parse(obj["policy"])
         if type(obj) is not dict or set(obj) != fields or obj["mode"] != "read-only":
             raise ValueError
         minutes = obj["interval_minutes"]
@@ -93,7 +102,7 @@ def load_config(path: Path) -> Config | None:
             raise ValueError
         rules = LiveRules(str(household), plan, since, _ids(obj["accounts"]), _ids(obj["expense_categories"]),
                           _ids(obj["payroll"]), _ids(obj["payroll_payees"]), _mapping(obj["coverage"]),
-                          _mapping(obj["forecasts"]))
+                          _mapping(obj["forecasts"]), policy)
         return Config(rules, minutes)
     except (ValueError, OSError, TypeError, AttributeError, RecursionError):
         raise ValueError("Invalid private sync configuration or plan lock.") from None

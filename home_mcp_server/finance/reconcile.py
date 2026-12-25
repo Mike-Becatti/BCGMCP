@@ -1,4 +1,4 @@
-"""Normalized synthetic facts and deterministic reconstruction of a paycheck."""
+"""Normalized facts and deterministic reconstruction of a paycheck."""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -49,7 +49,8 @@ class Entry:
         integer(self.amount)
         if type(self.posted) is not date or type(self.deleted) is not bool:
             raise ValueError("invalid_entry")
-        if self.kind not in ("payroll", "expense", "split", "refund", "transfer", "card_payment", "unclassified"):
+        if self.kind not in ("payroll", "expense", "split", "refund", "transfer", "card_payment",
+                             "other_credit", "unclassified"):
             raise ValueError("invalid_kind")
         if self.parent is not None:
             identifier(self.parent)
@@ -59,7 +60,7 @@ class Entry:
             identifier(self.original)
             if self.kind != "refund" or self.original == self.key:
                 raise ValueError("invalid_refund")
-        if self.kind in ("payroll", "refund") and self.amount <= 0:
+        if self.kind in ("payroll", "refund", "other_credit") and self.amount <= 0:
             raise ValueError("invalid_credit")
         if self.kind in ("expense", "split") and self.amount >= 0:
             raise ValueError("invalid_debit")
@@ -137,7 +138,25 @@ def _expense(entry: Entry, refund: int, reserves: set[str]) -> Expense:
     return Expense("posted:" + entry.key, -entry.amount - refund, coverage, forecast)
 
 
-def reconcile(template: PayPeriod, payroll_id: str, entries: dict[str, Entry], pending, matches):
+def _claim(lines, balances, *, carry=False):
+    """Cap a mapped request before applying refunds. Unknown funds still fail closed."""
+    shares = []
+    for line in lines:
+        keys = [line.key]
+        if carry and "carry:" + line.key in balances:
+            keys.insert(0, "carry:" + line.key)
+        if not any(key in balances for key in keys):
+            raise ValueError("unknown_mapped_fund")
+        remaining = line.amount
+        for key in keys:
+            used = min(remaining, balances.get(key, 0))
+            if used:
+                shares.append(Line(key, used))
+                remaining -= used
+    return tuple(shares)
+
+
+def reconcile(template: PayPeriod, payroll_id: str, entries: dict[str, Entry], pending, matches, *, mapped=False):
     """Return the assigned snapshot and evidence digest, independent of import order."""
     start, end = template.payday, template.next_payday
     payroll = entries.get(payroll_id)
@@ -181,7 +200,9 @@ def reconcile(template: PayPeriod, payroll_id: str, entries: dict[str, Entry], p
             disputed = True
 
     reserves = {line.key for line in template.opening_reserves}
-    for entry in entries.values():
+    funds = {line.key: line.amount for line in template.opening_reserves + template.protected}
+    estimates = {line.key: line.amount for line in template.essentials}
+    for entry in sorted(entries.values(), key=lambda item: (item.posted, item.key)):
         if entry.kind == "refund":
             continue
         if entry.key in assigned:
@@ -191,7 +212,16 @@ def reconcile(template: PayPeriod, payroll_id: str, entries: dict[str, Entry], p
             continue
         evidence.append(entry)
         if entry.kind == "expense":
-            expenses.append(_expense(entry, refunds[entry.key], reserves))
+            if mapped:
+                entry = replace(entry, coverage=_claim(entry.coverage, funds, carry=True),
+                                forecast_use=_claim(entry.forecast_use, estimates))
+            expense = _expense(entry, refunds[entry.key], reserves)
+            if mapped:
+                for line in expense.coverage:
+                    funds[line.key] -= line.amount
+                for line in expense.forecast_use:
+                    estimates[line.key] -= line.amount
+            expenses.append(expense)
         elif entry.kind == "unclassified" or (entry.kind == "payroll" and entry != payroll):
             unresolved = True
 

@@ -12,6 +12,8 @@ finance-sync.private.json
 finance-selection*.json
 *.bcgfinance
 finance-pilot.private.json
+finance-replay.private.json
+finance-household.private.json
 finance-inventory*.json
 finance-backup.key
 .pnpm-store/

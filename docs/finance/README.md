@@ -34,6 +34,11 @@ The optional owner worker can list private setup choices, read one locked USD
 plan and refresh a dedicated ledger. The private service can open the verified
 ledger without an owner credential. Live imports, sharing and deployment remain off.
 
+**Milestone 9 adds [household rules and two-period rehearsal](household-pilot.md).**
+The owner can pin a deposit, check paired card and loan transfers, allocate
+repayments to purchases and review exceptions. The replay uses the same
+expense allocation as the ledger. Rehearsal files cannot start synchronization.
+
 Run the 11 acceptance scenarios and additional checks from the repository root.
 
 ```sh

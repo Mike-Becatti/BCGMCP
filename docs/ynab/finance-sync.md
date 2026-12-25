@@ -59,6 +59,10 @@ is never overwritten. Remove the report securely when finished.
 
 ## Configure and check offline
 
+For a new household pilot use [the Milestone 9 policy](../finance/household-pilot.md).
+It adds exact deposit evidence and repayment matching. The basic Milestone 8
+configuration below remains available for existing installations.
+
 Place the reviewed choices in `$config`. Every field is required. The
 household UUID must match the canonical household. The two payroll arrays
 can each be empty if the other has entries.
@@ -89,7 +93,8 @@ can each be empty if the other has entries.
 - Map a category once. Discretionary spending consumes the remainder.
   `coverage` uses the named protected fund or reserve. `forecasts` draws
   down the named essential estimate. Each mapping applies to the entire
-  debit or split child. Match fund names to the reviewed period exactly.
+  debit or split child, up to the remaining balance. Any excess is uncovered.
+  Match fund names to the reviewed period exactly.
   Unclassified items, unapproved transactions, unmatched refunds, mixed
   splits and transfers outside the selection require review. Invalid funding
   can block publication. Scheduled items never create automatic obligations.

@@ -11,7 +11,8 @@ from uuid import uuid4
 from home_mcp_server.finance import workflow_contract as c
 from home_mcp_server.finance.approval import ApprovalAuthority
 from home_mcp_server.finance.broker import FinanceBroker
-from home_mcp_server.finance.reconcile import Batch
+from home_mcp_server.finance.reconcile import Batch, Entry
+from home_mcp_server.integrations.finance.calculation import Line
 from home_mcp_server.finance.ledger import Ledger
 from home_mcp_server.finance.storage import MIGRATIONS
 from home_mcp_server.security import PolicyRule, PolicySnapshot, RuleEffect
@@ -108,6 +109,21 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(current["reserves"])
         await self.apply(dict(kind="resolve_deferred", item_id=plan["deferred"][0]["item_id"]))
         self.assertEqual((await self.call(c.PLAN))["deferred"], [])
+
+    async def test_revise_remaining_estimate_after_mapped_overrun(self):
+        self.home.ledger = self.store = Ledger(self.store.path.with_name("mapped.sqlite3"),
+                                              household=self.store.household, source="ynab-live:test", plan="sample")
+        self.home.rules = [r for r in self.home.rules if r.operation not in c.TOOLS]
+        enable(self.home)
+        groceries = Entry("shopping", FIRST, "expense", -180000, forecast_use=(Line("food", 180000),))
+        self.store.import_batch(Batch(*self.store.scope, 1, (PAY, groceries)), now=NOW)
+        plan = await self.call(c.PLAN)
+        await self.apply(dict(kind="open_period", **plan["payroll"][0], next_payday="2026-05-15",
+                              adjustments=0, protected=[], essentials=[dict(key="food", amount=100000)],
+                              opening_reserves=[], allowances=[]))
+        self.assertEqual((await self.call(c.PLAN))["estimates"][0]["amount"], 0)
+        await self.apply(dict(kind="set_estimate", key="food", amount=30000))
+        self.assertEqual((await self.call(c.PLAN))["estimates"][0]["amount"], 30000)
 
     async def test_subject_session_approval_replay_concurrency(self):
         self.home.start()

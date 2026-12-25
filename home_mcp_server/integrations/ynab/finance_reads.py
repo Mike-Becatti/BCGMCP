@@ -20,6 +20,7 @@ class Account:
     balance: int
     on_budget: bool
     closed: bool
+    kind: str | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -38,6 +39,7 @@ class Transaction(Part):
     cleared: str
     parts: tuple[Part, ...]
     payee_id: str | None = None
+    transfer_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -112,7 +114,8 @@ def _part(row):
 
 def _parse(row, resource, plan, seen):
     if resource == "accounts":
-        return Account(row["id"], _number(row["balance"]), _flag(row["on_budget"]), _flag(row["closed"]))
+        return Account(row["id"], _number(row["balance"]), _flag(row["on_budget"]), _flag(row["closed"]),
+                       _optional_key(row.get("type")))
     scheduled = resource == "scheduled_transactions"
     parent_field = "scheduled_transaction_id" if scheduled else "transaction_id"
     if type(row["subtransactions"]) is not list:
@@ -143,7 +146,7 @@ def _parse(row, resource, plan, seen):
     if row["cleared"] not in ("cleared", "uncleared", "reconciled"):
         raise ValueError("invalid cleared status")
     return Transaction(*fields, account, _date(row["date"]), _flag(row["approved"]), row["cleared"], children,
-                       _optional_key(row.get("payee_id")))
+                       _optional_key(row.get("payee_id")), _optional_key(row.get("transfer_transaction_id")))
 
 
 def _merge(body, plan, resource, since, previous):

@@ -142,6 +142,14 @@ class Workflows:
         elif change.kind == "set_estimate":
             target = revise_estimate(period, change.key, change.amount)
             kind, lines = "essentials", target.essentials
+            if self.store.scope[1].startswith("ynab-live:"):
+                # The old estimate capped forecast use. Preserve spending beyond
+                # that cap when setting the remaining amount for this paycheck.
+                entries = load_entries(self.db, self.hh)
+                spent = sum(item.amount for item in period.expenses if not item.pending
+                            and any(line.key == change.key for line in
+                                    entries[item.key.removeprefix("posted:")].forecast_use))
+                lines = (Line(change.key, spent + change.amount),)
         else:
             kind, lines = "protected", (Line(change.key, change.amount),)
             _require(len(period.protected) < 64 or change.key in {x.key for x in period.protected})
