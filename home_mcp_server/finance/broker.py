@@ -181,29 +181,34 @@ class FinanceBroker:
             return {"error": "no_open_period"}
         if name != DASHBOARD and args["revision"] != snapshot.revision:
             return {"error": "revision_changed"}
-        period, result = snapshot.period, snapshot.result
-        last = snapshot.last_success
-        if not self.fresh(last, now):
-            period = replace(period, stale=True)
-            result = calculate(period)
-        base = dict(version=1, revision=snapshot.revision, currency=period.currency)
-        if name == PREVIEW:
-            quote = preview_purchase(period, Expense("preview", args["amount"]))
-            return dict(**base, status=quote.status, reasons=list(quote.reasons),
-                        before=result.remainder, after=quote.remainder)
-        base.update(status=result.status, reasons=list(result.reasons), as_of=period.as_of.isoformat())
-        if name == DASHBOARD:
-            return dict(**base, next_payday=period.next_payday.isoformat(), days_remaining=result.days_remaining,
-                        remainder=result.remainder, breakdown=asdict(result.breakdown))
-        reserves = {line.key for line in period.opening_reserves}
-        posted = [e for e in period.expenses if not e.pending]
-        pending = [e for e in period.expenses if e.pending]
-        return dict(**base, payday=period.payday.isoformat(), last_success=last,
-                    repayment_total=period.repayment_total, contribution_total=period.contribution_total,
-                    posted_total=sum(e.amount for e in posted),
-                    reserve_used=sum(s.amount for e in posted for s in e.coverage if s.key in reserves),
-                    protected_used=sum(s.amount for e in posted for s in e.coverage if s.key not in reserves),
-                    pending_count=len(pending), pending_total=sum(e.amount for e in pending))
+        return read_snapshot(snapshot, name, args, stale=not self.fresh(snapshot.last_success, now))
+
+
+def read_snapshot(snapshot, name, args, *, stale):
+    """Format a previously authorized read without changing any ledger state."""
+    period, result = snapshot.period, snapshot.result
+    last = snapshot.last_success
+    if stale:
+        period = replace(period, stale=True)
+        result = calculate(period)
+    base = dict(version=1, revision=snapshot.revision, currency=period.currency)
+    if name == PREVIEW:
+        quote = preview_purchase(period, Expense("preview", args["amount"]))
+        return dict(**base, status=quote.status, reasons=list(quote.reasons),
+                    before=result.remainder, after=quote.remainder)
+    base.update(status=result.status, reasons=list(result.reasons), as_of=period.as_of.isoformat())
+    if name == DASHBOARD:
+        return dict(**base, next_payday=period.next_payday.isoformat(), days_remaining=result.days_remaining,
+                    remainder=result.remainder, breakdown=asdict(result.breakdown))
+    reserves = {line.key for line in period.opening_reserves}
+    posted = [e for e in period.expenses if not e.pending]
+    pending = [e for e in period.expenses if e.pending]
+    return dict(**base, payday=period.payday.isoformat(), last_success=last,
+                repayment_total=period.repayment_total, contribution_total=period.contribution_total,
+                posted_total=sum(e.amount for e in posted),
+                reserve_used=sum(s.amount for e in posted for s in e.coverage if s.key in reserves),
+                protected_used=sum(s.amount for e in posted for s in e.coverage if s.key not in reserves),
+                pending_count=len(pending), pending_total=sum(e.amount for e in pending))
 
 
 def mcp_server(broker: FinanceBroker, envelope_for_request, *, approval_for_request=None):

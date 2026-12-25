@@ -73,6 +73,19 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(receipt["remainder"], review["after"])
         return receipt
 
+    async def test_carried_opening_funds_only_in_their_own_namespace(self):
+        self.store.import_batch(Batch(*self.store.scope, 1, (PAY,)), now=NOW)
+        change = dict(kind="open_period", payday=FIRST.isoformat(), net_pay=PAY.amount,
+                      next_payday="2026-05-15", adjustments=0, allowances=[], essentials=[],
+                      protected=[dict(key="rent", amount=500000)],
+                      opening_reserves=[dict(key="carry:rent", amount=300000)])
+        for key in ("carry:", "carry:carry:rent", "carry:other", "rent", "private:rent"):
+            await self.prepare(dict(change, opening_reserves=[dict(key=key, amount=1)]), "invalid_input")
+        await self.prepare(dict(change, opening_reserves=change["opening_reserves"] * 2), "invalid_input")
+        await self.prepare(dict(change, protected=change["opening_reserves"]), "invalid_input")
+        await self.apply(change)
+        self.assertEqual((await self.call(c.PLAN))["reserves"], change["opening_reserves"])
+
     async def test_open_obligation_transfer_estimate_deferral_and_history(self):
         self.store.import_batch(Batch(*self.store.scope, 1, (PAY, REPAIR)), now=NOW)
         plan = await self.call(c.PLAN)

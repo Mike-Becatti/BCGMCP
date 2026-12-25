@@ -45,6 +45,11 @@ and apply a grocery payment to the grocery estimate. The MCP explanation and
 PWA show separate totals for unlinked repayments and confirmed contributions.
 Neither increases the paycheck remainder.
 
+**Milestone 11 adds a [manual owner-only pilot](owner-pilot.md).**
+One explicit refresh reads YNAB and produces a private snapshot. The offline
+report and optional local MCP reader cannot start a refresh. Family access,
+automatic synchronization and ledger changes remain separate.
+
 Run the 11 acceptance scenarios and additional checks from the repository root.
 
 ```sh

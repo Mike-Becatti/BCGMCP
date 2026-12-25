@@ -22,7 +22,8 @@ Money = Annotated[int, Field(ge=-LIMIT, le=LIMIT)]
 Amount = Annotated[int, Field(ge=0, le=LIMIT)]
 Positive = Annotated[int, Field(gt=0, le=LIMIT)]
 Label = Annotated[str, Field(min_length=1, max_length=80, pattern=r"^[^\x00-\x1f\x7f]+$")]
-Key = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,63}$")]
+_KEY = r"[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,63}"
+Key = Annotated[str, Field(pattern=rf"^{_KEY}$")]
 Id = Annotated[str, Field(pattern="^[a-f0-9]{32}$")]
 Hash = Annotated[str, Field(pattern="^[a-f0-9]{64}$")]
 Day = Annotated[str, Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")]
@@ -49,6 +50,12 @@ class Line(Closed):
 Lines = Annotated[list[Line], Field(max_length=64)]
 
 
+class OpeningReserve(Closed):
+    # Only opening evidence can refer to a previous allocation in the carry namespace.
+    key: Annotated[str, Field(pattern=rf"^(?:carry:)?{_KEY}$")]
+    amount: Amount
+
+
 class Template(Closed):
     protected: Lines
     essentials: Lines
@@ -61,7 +68,17 @@ class Open(Template):
     next_payday: Day
     net_pay: Positive
     adjustments: Money
-    opening_reserves: Lines
+    opening_reserves: Annotated[list[OpeningReserve], Field(max_length=64)]
+
+    @field_validator("opening_reserves")
+    @classmethod
+    def check_opening(cls, lines, info):
+        protected = {line.key for line in info.data.get("protected", [])}
+        keys = {line.key for line in lines}
+        if (len(keys) != len(lines) or keys & protected
+                or any(k[6:] not in protected for k in keys if k.startswith("carry:"))):
+            raise ValueError("invalid_opening_reserves")
+        return lines
 
 
 class Obligation(Line):

@@ -86,6 +86,15 @@ and expense recovery. Suggest possible contributions for owner review only.
 Check split lines, conflicting classifications, corrected imports, pending
 matches, period boundaries and equal aggregate results in MCP and the PWA.
 
+## 11. Owner-only read-only pilot
+
+Use the [manual owner pilot](owner-pilot.md) to validate the active paycheck
+against a single live import. Exercise the private dashboard, explanation
+and preview without publishing to either existing catalog. Keep unconfirmed
+opening balances and earlier deficits in review. Verify failed reads, stale
+results, revocation and the first-period carry format. Follow the separate
+[deployment and recovery checklist](pilot.md) before sharing or enabling writes.
+
 ## Optional prompt for a future implementation session
 
 > Read docs/finance/README.md and implementation-plan.md. Inspect the current diff, completed tests and prior milestone evidence. Implement the next incomplete milestone within the existing architecture. Preserve family YNAB isolation and MCP parity. Use synthetic fixtures. Report changed files, commands, results, open decisions and anything requiring a live environment. Avoid unrelated edits or deployment.

@@ -39,6 +39,10 @@ feasibility fixtures.
 - Open a period against one confirmed payroll deposit on the selected day.
   Edit the previous allocations as a template. Opening reserves are accepted
   only for the first period. Previously protected balances carry independently.
+  A previously funded obligation named `rent` can have an opening line keyed
+  `carry:rent` alongside a protected `rent` line. Only opening lines accept
+  this prefix. The suffix must identify an existing protected line. Duplicate
+  or conflicting opening keys fail validation.
 - Set a total obligation, change an essential's remaining estimate or move
   an optional allowance between existing buckets. An allowance transfer leaves
   the spendable balance unchanged.

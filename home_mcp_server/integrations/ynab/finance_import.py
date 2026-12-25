@@ -116,6 +116,33 @@ def _normalize(tx: Transaction, rules: ImportRules) -> tuple[Entry, ...]:
     return (entry("split"), *expenses) if tx.parts else tuple(expenses)
 
 
+def read_image(client, rules, prior=None):
+    """Read and validate all collections before publishing anything to disk or memory."""
+    if client.live != isinstance(rules, LiveRules) or client.plan != rules.plan:
+        raise PermissionError("Finance scope mismatch.")
+    if client.live:
+        client.check_currency()
+    snapshot = _Snapshot(
+        client.accounts(prior.accounts if prior else None),
+        client.transactions(rules.since, prior.transactions if prior else None),
+        client.scheduled_transactions(prior.schedules if prior else None),
+    )
+    accounts = {a.key: a for a in snapshot.accounts.rows}
+    if (not rules.accounts <= accounts.keys() or not all(accounts[k].on_budget for k in rules.accounts)
+            or (client.live and any(accounts[k].closed for k in rules.accounts))
+            or any(tx.account_id not in accounts for tx in snapshot.transactions.rows)
+            or any(item.account_id not in accounts for item in snapshot.schedules.rows)):
+        raise ValueError("Missing account")
+    if isinstance(rules, LiveRules) and rules.policy is not None:
+        entries = project(rules, accounts, snapshot.transactions.rows)
+    else:
+        entries = tuple(entry for tx in snapshot.transactions.rows if tx.account_id in rules.accounts
+                        for entry in _normalize(tx, rules))
+    batch = Batch(rules.household, rules.source, rules.plan, "USD",
+                  snapshot.transactions.knowledge, entries)
+    return snapshot, batch
+
+
 class FinanceImporter:
     """Refresh private projections independently, then commit one complete transaction image."""
 
@@ -136,26 +163,7 @@ class FinanceImporter:
         self._check_scope()
         rules, prior = self._rules, None if full else self._last
         try:
-            if self._client.live:
-                self._client.check_currency()
-            snapshot = _Snapshot(
-                self._client.accounts(prior.accounts if prior else None),
-                self._client.transactions(rules.since, prior.transactions if prior else None),
-                self._client.scheduled_transactions(prior.schedules if prior else None),
-            )
-            accounts = {a.key: a for a in snapshot.accounts.rows}
-            if (not rules.accounts <= accounts.keys() or not all(accounts[k].on_budget for k in rules.accounts)
-                    or (self._client.live and any(accounts[k].closed for k in rules.accounts))
-                    or any(tx.account_id not in accounts for tx in snapshot.transactions.rows)
-                    or any(item.account_id not in accounts for item in snapshot.schedules.rows)):
-                raise ValueError("Missing account")
-            if isinstance(rules, LiveRules) and rules.policy is not None:
-                entries = project(rules, accounts, snapshot.transactions.rows)
-            else:
-                entries = tuple(entry for tx in snapshot.transactions.rows if tx.account_id in rules.accounts
-                                for entry in _normalize(tx, rules))
-            batch = Batch(rules.household, rules.source, rules.plan, "USD",
-                          snapshot.transactions.knowledge, entries)
+            snapshot, batch = read_image(self._client, rules, prior)
             # Recheck the plan and current owner switch immediately before publication.
             self._check_scope()
             revision = self._ledger.import_batch(batch, now=now, verified_refresh=self._client.live)
