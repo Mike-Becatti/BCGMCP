@@ -162,7 +162,8 @@ class Ledger:
             return self._open(db, state, template, payroll_id, actor, revision, now)
 
     def _open(self, db, state, template, payroll_id, actor, revision, now):
-        if (template.expenses or template.currency != self.scope[3] or template.stale
+        if (template.expenses or template.repayment_total or template.contribution_total
+                or template.currency != self.scope[3] or template.stale
                 or template.as_of >= template.next_payday
                 or template.ambiguous_match or template.incomplete or template.unresolved_expense):
             raise ValueError("invalid_template")

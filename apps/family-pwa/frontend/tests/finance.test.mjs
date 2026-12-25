@@ -34,6 +34,14 @@ test('the breakdown distinguishes posted spending, reserves and pending review',
   assert.match(render(Spending, { reasons: ['ambiguous_match'] }, { pending_total: 80000, pending_count: 1 }), /may overlap/);
 });
 
+test('repayments and contributions appear separately from paycheck arithmetic', () => {
+  assert.doesNotMatch(render(Spending), /Other money received/);
+  const html = render(Spending, {}, { repayment_total: 12340, contribution_total: 500000 });
+  assert.match(html, /Repayments without a linked purchase.*\$12\.34.*Household contributions.*\$500/);
+  assert.match(html, /don’t increase/);
+  assert.match(html, /Take-home pay.*\$3,000/);
+});
+
 test('review withholds even an old amount and explains multiple flags', () => {
   const review = render(Balance, { status: 'review', reasons: ['stale_input', 'ambiguous_match'] });
   assert.doesNotMatch(review, /\$250|Available/);

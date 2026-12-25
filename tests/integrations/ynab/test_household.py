@@ -74,6 +74,152 @@ class HouseholdTests(unittest.TestCase):
     def simulate(self, *rows):
         return replay(*rehearsal_config(self.draft), self.bank, self.image(*rows))["periods"]
 
+    def settlements(self, **decisions):
+        self.policy["settlements"] = dict(grocery_category="food", decisions=decisions,
+                                          contribution_hint=dict(account="checking", amount=500000, through_day=7))
+        return self.policy["settlements"]
+
+    @staticmethod
+    def decision(row, kind="repayment", child=None):
+        part = child or row
+        return dict(kind=kind, account=row["account_id"], date=row["date"], amount=part["amount"],
+                    category=part["category_id"], parent=row["id"] if child else None, payee=row.get("payee_id"))
+
+    def test_unlinked_receipt_never_restores_an_expense(self):
+        debit = purchase("debit", -75000, "project")
+        credit = purchase("credit", 75000, "project")
+        self.settlements(credit=self.decision(credit))
+        first, _ = self.simulate(debit, credit)
+        self.assertEqual(first["repayment_total"], 75000)
+        self.assertEqual((first["uncovered"], first["applied_credits"], first["remainder"]), (75000, 0, 775000))
+        self.assertEqual(first["signed_change"], 1000000)
+        self.assertTrue(all(not x["review"] and not x["linked"] for x in first["exceptions"]))
+        self.assertEqual(first, self.simulate(credit, debit)[0])
+        self.assertIsNone(self.simulate(credit, dict(credit, id="other"))[0]["remainder"])
+
+    def test_no_receipt_or_category_required_even_with_payroll_payee(self):
+        for category in ("uncertain", "work", None):
+            credit = purchase("credit", 12000, category, payee_id="shared", date="2026-05-15")
+            self.settlements(credit=self.decision(credit))
+            first, second = self.simulate(credit)
+            self.assertEqual((first["repayment_total"], second["repayment_total"]), (0, 12000))
+            self.assertEqual(second["remainder"], 850000)
+            self.assertEqual(second["exceptions"][0]["settlement"], "repayment")
+            self.assertFalse(second["exceptions"][0]["review"])
+
+    def test_split_repayment_and_link_do_not_overlap(self):
+        debit = purchase("charge", -50000, "project")
+        a, b = split("linked", 50000, category_id="project"), split("balance", 10000, category_id="work")
+        credit = purchase("purchase", 60000, None, subtransactions=[a, b])
+        self.policy["matches"] = {"linked": {"charge": 50000}}
+        self.settlements(balance=self.decision(credit, child=b))
+        first, _ = self.simulate(credit, debit)
+        self.assertEqual((first["applied_credits"], first["repayment_total"], first["other_inflows"]),
+                         (50000, 10000, 60000))
+        self.assertEqual(first["remainder"], 850000)
+        self.assertEqual(first["uncovered"], 0)
+
+    def test_hint_is_only_a_review_suggestion(self):
+        self.settlements()
+        row = purchase("candidate", 500000, None, date="2026-05-07")
+        sample = [row, dict(row, id="late", date="2026-05-08"), dict(row, id="card", account_id="card"),
+                  dict(row, id="other", amount=499999), dict(row, id="uncleared", cleared="uncleared")]
+        detail = replay(*rehearsal_config(self.draft), self.bank, self.image(*sample))
+        self.assertEqual([i["id"] for i in detail["contribution_candidates"]], ["candidate"])
+        self.assertNotIn(CANARY, json.dumps(detail))
+        first, _ = self.simulate(row)
+        self.assertEqual(first["contribution_total"], 0)
+        self.assertIsNone(first["remainder"])
+        self.policy["settlements"]["contribution_hint"]["amount"] = 1000000
+        detail = replay(*rehearsal_config(self.draft), self.bank, self.image())
+        self.assertEqual(detail["contribution_candidates"], [])
+
+    def test_confirmed_split_contribution_and_repayment_are_informational(self):
+        a, b = split("rent", 500000), split("extra", 30000)
+        tx = purchase("purchase", 530000, None, date="2026-05-01", subtransactions=[a, b])
+        rules = self.settlements(extra=self.decision(tx, child=b))
+        def report():
+            return replay(*rehearsal_config(self.draft), self.bank, self.image(tx))
+        candidate, = report()["contribution_candidates"]
+        self.assertEqual((candidate["parent"], candidate["id"]), ("purchase", "rent"))
+        rules["decisions"]["rent"] = self.decision(tx, "contribution", a)
+        self.assertEqual(report()["contribution_candidates"], [])
+        first, _ = self.simulate(tx)
+        self.assertEqual((first["contribution_total"], first["repayment_total"]), (500000, 30000))
+        self.assertEqual((first["remainder"], first["signed_change"]), (850000, 1530000))
+        self.policy["deposits"]["pay0"]["confirmed"] = False
+        first, _ = self.simulate(tx)
+        self.assertIsNone(first["remainder"])
+        self.assertEqual(first["reasons"], ["missing_payroll", "unconfirmed_boundary"])
+        first, _ = self.simulate(tx, purchase("unrelated", 20000, None))
+        self.assertIn("unresolved_expense", first["reasons"])
+
+    def test_grocery_payment_consumes_estimate_once_and_counts_excess(self):
+        for amount in (30000, 75000):
+            payment = purchase("family", -amount, "uncertain")
+            self.settlements(family=self.decision(payment, "grocery_payment"))
+            first, _ = self.simulate(payment)
+            self.assertEqual(first["remaining_estimates"], max(0, 50000 - amount))
+            self.assertEqual(first["remainder"], 900000 - max(amount, 50000))
+            self.assertEqual((first["debit_count"], first["uncovered"]), (1, amount))
+            self.assertTrue(first["debit_ids_match"])
+            self.assertFalse(first["exceptions"][0]["review"])
+
+    def test_split_grocery_and_pending_purchase_reconcile_once(self):
+        a, b = split("foodshare", -40000, category_id="uncertain"), split("separate", -10000)
+        tx = purchase("purchase", -50000, None, subtransactions=[a, b])
+        self.settlements(foodshare=self.decision(tx, "grocery_payment", a))
+        first, _ = self.simulate(tx)
+        self.assertEqual((first["debit_count"], first["remaining_estimates"]), (2, 10000))
+        template = PayPeriod(payday=START, next_payday=START + timedelta(days=14), as_of=START,
+                             net_pay=None, essentials=(Line("groceries", 50000),))
+        pending = {"item": dict(amount=40000, purchased=START.isoformat(), payday=START.isoformat())}
+        entries = self.entries(tx)
+        period, _ = reconcile(template, "pay0", entries, pending, {}, mapped=True)
+        self.assertTrue(period.ambiguous_match)
+        period, _ = reconcile(template, "pay0", entries, pending, {"item": "foodshare"}, mapped=True)
+        self.assertFalse(period.ambiguous_match)
+        self.assertEqual(sum(e.amount for e in period.expenses), 50000)
+
+    def test_missing_or_changed_evidence_requires_fresh_review(self):
+        tx = purchase("credit", 10000, "work", payee_id="shared")
+        self.settlements(credit=self.decision(tx))
+        for change in (dict(amount=5000), dict(amount=-10000), dict(date="2026-05-09"),
+                       dict(account_id="card"), dict(category_id="other"), dict(payee_id=None),
+                       dict(approved=False), dict(cleared="uncleared")):
+            with self.assertRaisesRegex(ValueError, "recheck_settlement_evidence"):
+                self.entries(dict(tx, **change))
+        with self.assertRaisesRegex(ValueError, "recheck_settlement_evidence"):
+            self.entries()
+
+    def test_transfer_cannot_be_a_repayment(self):
+        debit, credit = transfer("card")
+        self.settlements(to=self.decision(credit))
+        with self.assertRaises(ValueError):
+            self.entries(debit, credit)
+
+    def test_reject_conflicting_and_malformed_decisions(self):
+        decision = self.decision(purchase("credit", 10000, "work"))
+        binding = parse_config(self.raw).binding
+        rules = self.settlements(credit=decision)
+        self.assertNotEqual(binding, parse_config(self.raw).binding)
+        for change in (dict(matches={"credit": {"expense": 10000}}), dict(other_credits=["credit"]),
+                       dict(matches={"other": {"credit": 10000}})):
+            with self.assertRaises(ValueError):
+                parse_config(dict(self.raw, policy=dict(self.policy, **change)))
+        for change in (dict(through_day=0), dict(amount=True), dict(account="other")):
+            with self.assertRaises(ValueError):
+                parse_config(dict(self.raw, policy=dict(self.policy, settlements=dict(
+                    rules, contribution_hint=dict(rules["contribution_hint"], **change)))))
+        for change in (dict(kind="payroll"), dict(amount=True), dict(kind="grocery_payment"),
+                       dict(amount=-10000), dict(parent="credit"), dict(account="other"), dict(extra=True)):
+            self.settlements(credit=dict(decision, **change))
+            with self.assertRaises(ValueError):
+                parse_config(self.raw)
+        self.settlements(pay0=decision)
+        with self.assertRaises(ValueError):
+            parse_config(self.raw)
+
     def test_only_exact_confirmed_payroll(self):
         other = purchase("bonus", 1000000, None, payee_id="shared")
         entries = self.entries(other)
@@ -213,6 +359,32 @@ class HouseholdTests(unittest.TestCase):
         self.assertFalse(list(self.root.glob("*.sqlite3")))
         with patch.dict(os.environ, HOME_MCP_PROFILE="family"), self.assertRaises(PermissionError):
             run(self.path, self.root)
+
+    def test_worker_rechecks_receipts_on_deltas_and_withholds_stale_balance(self):
+        credit = purchase("credit", 25000, "work")
+        self.settlements(credit=self.decision(credit))
+        self.path.write_text(json.dumps(self.raw), encoding="utf-8")
+        now = NOW
+        worker = SyncWorker(self.path, self.root, load_config(self.path), clock=lambda: now)
+        with patch("home_mcp_server.integrations.ynab.finance_reads.build_opener") as opener:
+            wire = opener.return_value.open
+            wire.side_effect = [Response(*r) for r in (
+                settings(), page("accounts", 1, *self.accounts), page("transactions", 1, *self.pay, credit),
+                page("scheduled_transactions", 1))]
+            self.assertEqual(worker.tick().status, "synced")
+            template = PayPeriod(payday=START, next_payday=START + timedelta(days=14), as_of=START, net_pay=1000000)
+            worker.ledger.open_period(template, "pay0", actor="test", revision=1, now=now)
+            for version, delta in [(2, []), (3, [dict(credit, amount=26000)])]:
+                now += timedelta(minutes=15)
+                wire.side_effect = [Response(*r) for r in (
+                    settings(), page("accounts", version), page("transactions", version, *delta),
+                    page("scheduled_transactions", version))]
+                self.assertEqual(worker.tick().status, "refresh_failed" if delta else "synced")
+                snapshot = worker.ledger.snapshot(START, now.date())
+                self.assertEqual(snapshot.period.repayment_total, 25000)
+                self.assertEqual(snapshot.result.remainder, None if delta else 1000000)
+            self.assertTrue(worker.ledger.needs_full_refresh)
+            self.assertTrue(all(call.args[0].get_method() == "GET" for call in wire.call_args_list))
 
     def test_live_worker_keeps_dashboard_current_after_overrun(self):
         self.path.write_text(json.dumps(self.raw), encoding="utf-8")

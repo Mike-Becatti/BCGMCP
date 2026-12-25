@@ -7,7 +7,97 @@ from datetime import date
 
 from ...finance.reconcile import Entry, digest, integer
 from ..finance.calculation import Line
-from .finance_reads import _date, _key
+from .finance_reads import _date, _key, _optional_key
+
+
+@dataclass(frozen=True, repr=False)
+class Settlement:
+    """An owner decision about exactly one source line, without a purchase link."""
+    kind: str
+    account: str
+    date: str
+    amount: int
+    category: str | None
+    parent: str | None
+    payee: str | None
+
+    @classmethod
+    def parse(cls, obj):
+        if type(obj) is not dict or set(obj) != set(cls.__annotations__):
+            raise ValueError("invalid_settlement")
+        kind, amount = obj["kind"], integer(obj["amount"])
+        if (kind not in ("repayment", "contribution", "grocery_payment")
+                or amount == 0 or (amount < 0) != (kind == "grocery_payment")):
+            raise ValueError("invalid_settlement")
+        return cls(kind, _key(obj["account"]), _date(obj["date"]).isoformat(), amount,
+                   _optional_key(obj["category"]), _optional_key(obj["parent"]), _optional_key(obj["payee"]))
+
+    @classmethod
+    def evidence(cls, kind, tx, part):
+        return cls(kind, tx.account_id, tx.posted.isoformat(), part.amount, part.category_id,
+                   tx.key if tx.parts else None, tx.payee_id)
+
+
+@dataclass(frozen=True, repr=False)
+class ContributionHint:
+    account: str
+    amount: int
+    through_day: int
+
+    @classmethod
+    def parse(cls, obj):
+        if (type(obj) is not dict or set(obj) != set(cls.__annotations__)
+                or integer(obj["amount"]) <= 0 or not 1 <= integer(obj["through_day"]) <= 31):
+            raise ValueError("invalid_contribution_hint")
+        return cls(_key(obj["account"]), obj["amount"], obj["through_day"])
+
+
+@dataclass(frozen=True, repr=False)
+class Settlements:
+    grocery_category: str | None
+    contribution_hint: ContributionHint | None
+    decisions: tuple[tuple[str, Settlement], ...]
+
+    @classmethod
+    def parse(cls, obj):
+        if (type(obj) is not dict or set(obj) != set(cls.__annotations__)
+                or type(obj["decisions"]) is not dict or len(obj["decisions"]) > 1000):
+            raise ValueError("invalid_settlements")
+        hint = obj["contribution_hint"]
+        return cls(_optional_key(obj["grocery_category"]), None if hint is None else ContributionHint.parse(hint),
+                   tuple(sorted((_key(k), Settlement.parse(v)) for k, v in obj["decisions"].items())))
+
+    def validate(self, rules, reserved):
+        if ((self.grocery_category is not None and self.grocery_category not in dict(rules.forecasts))
+                or (self.contribution_hint and self.contribution_hint.account not in rules.accounts)):
+            raise ValueError("invalid_settlement_scope")
+        for key, item in self.decisions:
+            if (key in reserved or item.parent in reserved or key == item.parent
+                    or item.account not in rules.accounts or _date(item.date) < rules.since
+                    or (item.kind == "grocery_payment" and self.grocery_category is None)):
+                raise ValueError("invalid_settlement_decision")
+
+    def verified(self, transactions):
+        decisions = dict(self.decisions)
+        seen = set()
+        for tx in transactions:
+            for part in tx.parts or (tx,):
+                decision = decisions.get(part.key)
+                if not decision:
+                    continue
+                if (part.key in seen or not _eligible(tx)
+                        or Settlement.evidence(decision.kind, tx, part) != decision):
+                    raise ValueError("recheck_settlement_evidence")
+                seen.add(part.key)
+        if seen != decisions.keys():
+            raise ValueError("recheck_settlement_evidence")
+        return decisions
+
+
+def _eligible(tx):
+    return (tx.approved and tx.cleared in ("cleared", "reconciled")
+            and not tx.transfer_account_id and not tx.transfer_id
+            and all(not p.transfer_account_id and p.amount * tx.amount > 0 for p in tx.parts))
 
 
 @dataclass(frozen=True, repr=False)
@@ -35,6 +125,7 @@ class Policy:
     # Each approved credit can pay several purchases. Never infer links from amounts.
     matches: tuple[tuple[str, tuple[tuple[str, int], ...]], ...]
     other_credits: tuple[str, ...]
+    settlements: Settlements | None = None
 
     @classmethod
     def parse(cls, obj):
@@ -48,7 +139,7 @@ class Policy:
                 raise ValueError
             return sorted((_key(k), v) for k, v in value.items())
 
-        if type(obj) is not dict or set(obj) != set(cls.__annotations__):
+        if type(obj) is not dict or set(obj) | {"settlements"} != set(cls.__annotations__):
             raise ValueError
         deposits = []
         for key, info in mapping(obj["deposits"]):
@@ -65,7 +156,8 @@ class Policy:
                 raise ValueError
             links.append((credit, pairs))
         return cls(tuple(deposits), loans, ids(obj["business"]), ids(obj["reimbursements"]),
-                   ids(obj["review"]), tuple(links), ids(obj["other_credits"]))
+                   ids(obj["review"]), tuple(links), ids(obj["other_credits"]),
+                   Settlements.parse(obj["settlements"]) if "settlements" in obj else None)
 
     def validate(self, rules, categories):
         if (not self.deposits or rules.payroll or rules.payroll_payees
@@ -79,9 +171,14 @@ class Policy:
         credits = [d.key for d in self.deposits] + list(self.other_credits) + list(dict(self.matches))
         if len(credits) != len(set(credits)):
             raise ValueError("conflicting_credit")
+        if self.settlements:
+            reserved = set(credits) | {k for _, pairs in self.matches for k, _ in pairs}
+            self.settlements.validate(rules, reserved)
 
     def binding(self):
         values = asdict(self)
+        if self.settlements is None:
+            del values["settlements"]  # Preserve existing household scope digests.
         values["deposits"] = [dict(asdict(d), posted=d.posted.isoformat()) for d in self.deposits]
         return digest(values)
 
@@ -108,9 +205,10 @@ def project(rules, accounts, transactions):
             or any(not accounts[k].on_budget or accounts[k].closed for k in rules.accounts)):
         raise ValueError("invalid_household_image")
     expenses, credits, result = {}, {}, []
+    decisions = policy.settlements.verified(transactions) if policy.settlements else {}
 
     def expense(part, tx, parent=None):
-        cat = part.category_id
+        cat = policy.settlements.grocery_category if part.key in decisions else part.category_id
         if (cat not in rules.expense_categories and cat not in coverage and cat not in forecasts
                 and cat not in external and cat not in review):
             return None
@@ -160,7 +258,7 @@ def project(rules, accounts, transactions):
             result.extend(items)
             for p in parts:
                 expenses[p.key] = (p, tx)
-                if p.category_id in review:
+                if p.category_id in review and p.key not in decisions:
                     # Count the charge in full while withholding a spendable headline.
                     result.append(Entry("review:" + digest(p.key), tx.posted, "unclassified", 0))
 
@@ -171,6 +269,9 @@ def project(rules, accounts, transactions):
             for key, amount in pairs:
                 allocated[key] += amount
     for key, (part, tx) in credits.items():
+        if key in decisions:
+            result.append(Entry(key, tx.posted, decisions[key].kind, part.amount))
+            continue
         pairs = links.get(key, ())
         if key in policy.other_credits and part.category_id not in external:
             # A reviewed, unrelated inflow contributes nothing to payroll or expense recovery.
@@ -186,3 +287,23 @@ def project(rules, accounts, transactions):
         for original, amount in pairs:
             result.append(Entry("link:" + digest([key, original]), tx.posted, "refund", amount, original=original))
     return tuple(result)
+
+
+def contribution_candidates(policy, transactions, entries):
+    """Return private review evidence only. A hint never classifies a credit."""
+    hint = policy.settlements.contribution_hint if policy.settlements else None
+    if not hint:
+        return []
+    reserved = {d.key for d in policy.deposits} | set(policy.other_credits) | set(dict(policy.matches))
+    candidates = []
+    for tx in transactions:
+        if (tx.account_id != hint.account or tx.posted.day > hint.through_day
+                or tx.key in reserved or not _eligible(tx)):
+            continue
+        for part in tx.parts or (tx,):
+            if (part.amount == hint.amount and part.key not in reserved and part.key in entries
+                    and entries[part.key].kind == "unclassified"):
+                item = asdict(Settlement.evidence("contribution", tx, part))
+                del item["kind"]
+                candidates.append(dict(id=part.key, **item))
+    return sorted(candidates, key=lambda item: (item["date"], item["id"]))

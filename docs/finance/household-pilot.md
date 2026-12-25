@@ -87,6 +87,69 @@ New York calendar days. Amounts are integer USD milliunits. One dollar is 1000.
   review. A late credit belongs to the original purchase period. Existing
   closed statements remain immutable.
 
+## Repayments without receipts and household contributions
+
+Add the optional `settlements` object inside `policy`. Omitting it preserves
+the existing policy binding. This synthetic example shows three independent
+decisions. Use only lines present in the private source window.
+
+```json
+{
+  "grocery_category": "food",
+  "contribution_hint": {"account": "checking", "amount": 500000, "through_day": 5},
+  "decisions": {
+    "repayment1": {
+      "kind": "repayment", "account": "checking", "date": "2026-05-06",
+      "amount": 28000, "category": "project", "parent": null, "payee": null
+    },
+    "deposit-part1": {
+      "kind": "contribution", "account": "checking", "date": "2026-05-03",
+      "amount": 500000, "category": null, "parent": "deposit1", "payee": "payer1"
+    },
+    "purchase1": {
+      "kind": "grocery_payment", "account": "checking", "date": "2026-05-08",
+      "amount": -45000, "category": "mixed-use", "parent": null, "payee": "recipient1"
+    }
+  }
+}
+```
+
+Start with empty `decisions` to preview hints. Use `null` for an unused
+`contribution_hint` or `grocery_category`. The latter must identify a mapped
+forecast category when a grocery payment is present.
+
+- **Money received for earlier expenses.** Choose `repayment` when the purpose
+  is known but the original purchase is unknown. A receipt is optional. The
+  credit clears its own review flag and leaves all purchases and reserves
+  unchanged. If a link becomes known, replace this decision with an allocation
+  in `matches`. A single line cannot receive both treatments.
+- **Money paid to someone who bought groceries.** Choose `grocery_payment`
+  for the actual debit. It consumes the remaining grocery estimate once and
+  counts any excess as spending. Match an existing pending purchase through
+  the normal review workflow. Avoid entering a second purchase for the receipt.
+  A separate bank debit always counts until reconciled.
+- **Rent and groceries received.** The private `contribution_candidates` list
+  checks the exact account and amount on days 1 through `through_day` inclusive.
+  It covers the entire source window before the final payday, including earlier
+  months and split children. A hint cannot confirm a contribution. Verify its
+  purpose, use the candidate ID as the decision key and add
+  `"kind": "contribution"` to the remaining fields. Unclassified credits in
+  the two periods still block the remainder. Neither a name nor a recurring
+  amount determines the purpose.
+
+The decision key is the transaction ID or split child ID. Supply the parent
+transaction's payee ID and the individual line's signed amount and category.
+Use literal `null` only for absent values. Every refresh checks the source
+evidence, approval and cleared or reconciled status. Transfers and mixed-sign
+splits are ineligible. Missing or changed evidence stops the refresh and
+requires review. Never approve a whole split by classifying one child.
+
+The replay's `repayment_total` and `contribution_total` are subsets of
+`other_inflows`. They appear in the period received. Neither increases the
+remainder, confirms payroll or offsets an expense. The authorized
+`finance_explain` tool and PWA show only these aggregates for settlements.
+Candidate evidence and decision IDs stay in the owner files.
+
 ## Run and check
 
 Use the owner environment and credential source from the sync guide. Set

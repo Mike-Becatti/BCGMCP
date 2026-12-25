@@ -15,8 +15,13 @@ use the following three operations without any PWA process running.
 | MCP operation | Optional family API | Result |
 | --- | --- | --- |
 | `finance_dashboard` with `{}` | GET `/api/finance/dashboard` | As-of date, next payday, days left, breakdown, signed remainder and revision |
-| `finance_explain` with `{"revision":2}` | GET `/api/finance/explain?revision=2` | Payday, last successful import, posted total, reserve and protected coverage, unmatched pending count and total |
+| `finance_explain` with `{"revision":2}` | GET `/api/finance/explain?revision=2` | Payday, last successful import, posted total, reserve and protected coverage, unmatched pending count and total, unlinked repayments and household contributions |
 | `finance_preview_purchase` with `{"revision":2,"currency":"USD","amount":100000}` | POST `/api/finance/preview` with the same JSON and `X-Home-PWA-CSRF: 1` | Before and after a hypothetical $100 purchase, with no entry, proposal or payment |
+
+Milestone 10 adds `repayment_total` and `contribution_total` to the explanation.
+Both are informational receipts for this period. Linked refunds already reduce
+posted spending and are excluded from both totals. See the
+[household rules](household-pilot.md#repayments-without-receipts-and-household-contributions).
 
 Use the actual dashboard revision for follow-up calls. The example ledger
 opens at revision 2 after one import and one period opening. Never combine

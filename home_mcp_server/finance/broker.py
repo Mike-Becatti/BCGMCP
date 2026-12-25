@@ -199,6 +199,7 @@ class FinanceBroker:
         posted = [e for e in period.expenses if not e.pending]
         pending = [e for e in period.expenses if e.pending]
         return dict(**base, payday=period.payday.isoformat(), last_success=last,
+                    repayment_total=period.repayment_total, contribution_total=period.contribution_total,
                     posted_total=sum(e.amount for e in posted),
                     reserve_used=sum(s.amount for e in posted for s in e.coverage if s.key in reserves),
                     protected_used=sum(s.amount for e in posted for s in e.coverage if s.key not in reserves),

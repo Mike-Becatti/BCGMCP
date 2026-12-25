@@ -39,6 +39,12 @@ The owner can pin a deposit, check paired card and loan transfers, allocate
 repayments to purchases and review exceptions. The replay uses the same
 expense allocation as the ledger. Rehearsal files cannot start synchronization.
 
+**Milestone 10 adds [flexible reimbursements and household contributions](household-pilot.md#repayments-without-receipts-and-household-contributions).**
+The owner can classify a repayment without a receipt, review possible contributions
+and apply a grocery payment to the grocery estimate. The MCP explanation and
+PWA show separate totals for unlinked repayments and confirmed contributions.
+Neither increases the paycheck remainder.
+
 Run the 11 acceptance scenarios and additional checks from the repository root.
 
 ```sh

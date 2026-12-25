@@ -12,7 +12,8 @@ from family_pwa.config import Settings
 from family_pwa.main import create_app
 from family_pwa.security import Actor
 from tests.integrations.finance.test_broker import Household
-from tests.integrations.finance.test_ledger import NOW
+from tests.integrations.finance.test_ledger import NOW, TODAY
+from home_mcp_server.finance.reconcile import Batch, Entry
 from tests.integrations.finance.workflow_probe import enable, reference, PENDING, DEFER
 from home_mcp_server.finance import workflow_contract as flow
 
@@ -72,6 +73,23 @@ def test_parity(tmp_path, household, index):
         assert client.get(BASE + "dashboard").json()["remainder"] is None
         assert client.post(BASE + "preview", headers=CSRF,
                            json=dict(PURCHASE, revision=home.ledger.revision)).json()["after"] is None
+
+
+def test_only_settlement_totals_reach_both_clients(tmp_path, household):
+    home = household
+    with TestClient(make_app(tmp_path, home, home.broker)) as client:
+        before = client.get(BASE + "dashboard").json()
+        credits = (Entry("private-repayment", TODAY, "repayment", 23000),
+                   Entry("private-contribution", TODAY, "contribution", 500000))
+        home.ledger.import_batch(Batch(*home.ledger.scope, 2, credits, previous=1), now=NOW)
+        after = client.get(BASE + "dashboard").json()
+        assert before["remainder"] == after["remainder"] and before["breakdown"] == after["breakdown"]
+        direct = asyncio.run(home.broker.call_tool("finance_explain", {"revision": 3}, home.sign(home.actor)))
+        response = client.get(BASE + "explain?revision=3")
+        assert response.json() == direct["structuredContent"]
+        assert "private-" not in response.text
+        assert response.json()["repayment_total"] == 23000
+        assert response.json()["contribution_total"] == 500000
 
 
 def test_private_errors_and_logout(tmp_path, household):

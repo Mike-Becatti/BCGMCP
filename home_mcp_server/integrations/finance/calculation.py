@@ -83,6 +83,9 @@ class PayPeriod:
     essentials: Lines = ()
     allowances: Lines = ()
     expenses: tuple[Expense, ...] = ()
+    # Informational receipts only. Neither restores expense coverage or increases pay.
+    repayment_total: int = 0
+    contribution_total: int = 0
     stale: bool = False
     incomplete: bool = False
     ambiguous_match: bool = False
@@ -98,6 +101,8 @@ class PayPeriod:
             raise ValueError("Expected a three-letter currency code")
         if self.net_pay is not None:
             _amount(self.net_pay)
+        _amount(self.repayment_total)
+        _amount(self.contribution_total)
         if type(self.adjustments) is not int:
             raise ValueError("Expected signed adjustment in integer milliunits")
         if any(type(flag) is not bool for flag in (

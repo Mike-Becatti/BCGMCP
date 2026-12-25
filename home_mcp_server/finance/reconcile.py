@@ -50,7 +50,7 @@ class Entry:
         if type(self.posted) is not date or type(self.deleted) is not bool:
             raise ValueError("invalid_entry")
         if self.kind not in ("payroll", "expense", "split", "refund", "transfer", "card_payment",
-                             "other_credit", "unclassified"):
+                             "other_credit", "repayment", "contribution", "unclassified"):
             raise ValueError("invalid_kind")
         if self.parent is not None:
             identifier(self.parent)
@@ -60,7 +60,7 @@ class Entry:
             identifier(self.original)
             if self.kind != "refund" or self.original == self.key:
                 raise ValueError("invalid_refund")
-        if self.kind in ("payroll", "refund", "other_credit") and self.amount <= 0:
+        if self.kind in ("payroll", "refund", "other_credit", "repayment", "contribution") and self.amount <= 0:
             raise ValueError("invalid_credit")
         if self.kind in ("expense", "split") and self.amount >= 0:
             raise ValueError("invalid_debit")
@@ -163,6 +163,7 @@ def reconcile(template: PayPeriod, payroll_id: str, entries: dict[str, Entry], p
     if payroll and (payroll.kind != "payroll" or payroll.posted != start):
         payroll = None
     expenses = []
+    repayments = contributions = 0
     disputed = False
     unresolved = False
     assigned = {}
@@ -222,10 +223,15 @@ def reconcile(template: PayPeriod, payroll_id: str, entries: dict[str, Entry], p
                 for line in expense.forecast_use:
                     estimates[line.key] -= line.amount
             expenses.append(expense)
+        elif entry.kind == "repayment":
+            repayments += entry.amount
+        elif entry.kind == "contribution":
+            contributions += entry.amount
         elif entry.kind == "unclassified" or (entry.kind == "payroll" and entry != payroll):
             unresolved = True
 
     snapshot = replace(template, net_pay=payroll.amount if payroll else None,
+                       repayment_total=integer(repayments), contribution_total=integer(contributions),
                        expenses=tuple(sorted(expenses, key=lambda item: item.key)),
                        ambiguous_match=disputed, unresolved_expense=unresolved)
     return snapshot, digest([e.record() for e in sorted(evidence, key=lambda e: e.key)])

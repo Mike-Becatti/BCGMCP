@@ -11,7 +11,7 @@ from pathlib import Path
 from ...finance.reconcile import active_entries, integer, reconcile
 from ..finance.calculation import Line, PayPeriod, calculate
 from .client import UpstreamError
-from .finance_policy import project
+from .finance_policy import contribution_candidates, project
 from .finance_reads import LiveFinanceClient
 from .finance_sync import _private_directory, _read_config, parse_config
 
@@ -51,7 +51,10 @@ def _period(rules, rows, entries, template, pay, following):
     start, end = pay.posted, following.posted
     period = PayPeriod(payday=start, next_payday=end, as_of=end - timedelta(days=1),
                        net_pay=None, **template)
-    period, _ = reconcile(period, pay.key, entries, {}, {}, mapped=True)
+    # replay() already verified this exact boundary deposit. An unconfirmed
+    # payday blocks payroll, but is not a second, unexplained purchase.
+    facts = entries if pay.confirmed else {k: v for k, v in entries.items() if k != pay.key}
+    period, _ = reconcile(period, pay.key, facts, {}, {}, mapped=True)
     result = calculate(period)
     # Independently index source debits. Never count a split parent, internal
     # settlement, or a second copy of a payment on the tracked loan account.
@@ -60,6 +63,7 @@ def _period(rules, rows, entries, template, pay, following):
     pools = {"business": rules.policy.business, "reimbursements": rules.policy.reimbursements}
     totals = {name: {"debits": 0, "credits": 0} for name in pools}
     links = dict(rules.policy.matches)
+    decisions = dict(rules.policy.settlements.decisions) if rules.policy.settlements else {}
     cards = loans = other_inflows = signed_change = 0
     for tx in rows.values():
         if tx.account_id not in rules.accounts or not start <= tx.posted < end:
@@ -85,12 +89,15 @@ def _period(rules, rows, entries, template, pay, following):
                 totals[pool]["debits" if part.amount < 0 else "credits"] += abs(part.amount)
             linked = (part.key in links and item is None and part.amount > 0
                       and tx.approved and all(p.amount > 0 and not p.transfer_account_id for p in tx.parts))
-            review = part.category_id in rules.policy.review or (
+            decision = decisions.get(part.key)
+            review = (not decision and not linked and part.category_id in rules.policy.review) or (
                 not linked and (item is None or item.kind == "unclassified"))
-            if pool or review:
+            if pool or review or decision:
                 exceptions.append(dict(id=part.key, date=tx.posted.isoformat(), amount=part.amount,
                                        category=part.category_id, pool=pool, linked=linked,
                                        review=review))
+                if decision:
+                    exceptions[-1]["settlement"] = decision.kind
 
     actual = {e.key: -e.amount for e in entries.values()
               if e.kind == "expense" and start <= e.posted < end}
@@ -118,6 +125,8 @@ def _period(rules, rows, entries, template, pay, following):
                   deposit_less_gross_debits=pay.amount - sum(expected.values()),
                   reasons=reasons, remainder=None if reasons else result.remainder,
                   exceptions=sorted(exceptions, key=lambda row: (row["date"], row["id"])))
+    if rules.policy.settlements:
+        report.update(repayment_total=period.repayment_total, contribution_total=period.contribution_total)
     return report, _carry(result)
 
 
@@ -131,7 +140,8 @@ def replay(config, template, accounts, transactions):
             or len({d.posted for d in deposits}) != len(deposits)
             or any(d.key not in rows or not d.matches(rows[d.key]) for d in deposits)):
         raise ValueError("recheck_deposit_evidence")
-    image = project(rules, accounts, tuple(tx for tx in rows.values() if tx.posted < end.posted))
+    source = tuple(tx for tx in rows.values() if tx.posted < end.posted)
+    image = project(rules, accounts, source)
     entries = active_entries({e.key: e for e in image})
     if len(entries) != len(image):
         raise ValueError("duplicate_evidence")
@@ -143,8 +153,11 @@ def replay(config, template, accounts, transactions):
             report["reasons"].append("prior_period_unreconciled")
             report["remainder"] = None
         periods.append(report)
-    return dict(version=1, mode="rehearsal", currency="USD", unit="milliunits",
-                scope_digest=config.binding, checkpoint=transactions.knowledge, periods=periods)
+    result = dict(version=1, mode="rehearsal", currency="USD", unit="milliunits",
+                  scope_digest=config.binding, checkpoint=transactions.knowledge, periods=periods)
+    if rules.policy.settlements:
+        result["contribution_candidates"] = contribution_candidates(rules.policy, source, entries)
+    return result
 
 
 def run(path, directory):

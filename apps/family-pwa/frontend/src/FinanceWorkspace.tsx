@@ -15,6 +15,7 @@ type Dashboard = Summary & {
 type Explanation = Summary & {
   as_of: string; payday: string; last_success: string | null; posted_total: number; reserve_used: number;
   protected_used: number; pending_count: number; pending_total: number;
+  repayment_total: number; contribution_total: number;
 };
 type Preview = Summary & { before: number | null; after: number | null };
 type Snapshot = { day: Dashboard; why: Explanation };
@@ -62,6 +63,16 @@ export function Spending({ day, why }: Snapshot) {
       {why.protected_used > 0 && <> and {money(why.protected_used)} from money already set aside</>}.
       {' '}Only <strong>{money(b.uncovered_posted)}</strong> counts against what’s left.
     </p>}
+    {(why.repayment_total > 0 || why.contribution_total > 0) && <>
+      <h4>Other money received</h4>
+      <dl>
+        {why.repayment_total > 0 && <div><dt>Repayments without a linked purchase</dt>
+          <dd>{money(why.repayment_total)}</dd></div>}
+        {why.contribution_total > 0 && <div><dt>Household contributions</dt>
+          <dd>{money(why.contribution_total)}</dd></div>}
+      </dl>
+      <p className="fin-note">These amounts don’t increase what’s left from this paycheck.</p>
+    </>}
     <h4>Pending review</h4>
     <p>{why.pending_count === 0 ? 'No purchases waiting to post.' :
       <>{why.pending_count} {why.pending_count === 1 ? 'purchase' : 'purchases'} totaling {money(why.pending_total)}

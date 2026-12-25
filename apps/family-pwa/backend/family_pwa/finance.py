@@ -66,6 +66,8 @@ class Explanation(Summary):
     payday: Day
     last_success: Annotated[str, Field(pattern=r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,6})?\+00:00$")] | None
     posted_total: Money
+    repayment_total: Annotated[int, Field(ge=0, le=MAX_SAFE)] = 0
+    contribution_total: Annotated[int, Field(ge=0, le=MAX_SAFE)] = 0
     reserve_used: Money
     protected_used: Money
     pending_count: Annotated[int, Field(ge=0, le=MAX_SAFE)]

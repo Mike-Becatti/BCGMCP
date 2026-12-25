@@ -77,6 +77,15 @@ payments. Replay two adjacent periods and compare the debit IDs, amounts and
 signed totals with source records. Keep personal mappings and results private.
 Unconfirmed decisions or discrepancies keep the pilot in review.
 
+## 10. Flexible reimbursements and household contributions
+
+Use [private settlement decisions](household-pilot.md#repayments-without-receipts-and-household-contributions)
+to record reviewed repayments without receipts, confirm contributions and
+count grocery payments once. Keep both types of receipts separate from payroll
+and expense recovery. Suggest possible contributions for owner review only.
+Check split lines, conflicting classifications, corrected imports, pending
+matches, period boundaries and equal aggregate results in MCP and the PWA.
+
 ## Optional prompt for a future implementation session
 
 > Read docs/finance/README.md and implementation-plan.md. Inspect the current diff, completed tests and prior milestone evidence. Implement the next incomplete milestone within the existing architecture. Preserve family YNAB isolation and MCP parity. Use synthetic fixtures. Report changed files, commands, results, open decisions and anything requiring a live environment. Avoid unrelated edits or deployment.

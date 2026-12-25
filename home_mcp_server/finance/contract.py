@@ -37,10 +37,11 @@ OUTPUTS = {
     EXPLAIN: closed(**SUMMARY, as_of=DATE, payday=DATE,
                     last_success={"type": ["string", "null"], "format": "date-time"},
                     posted_total=INTEGER, reserve_used=INTEGER, protected_used=INTEGER,
+                    repayment_total=INTEGER, contribution_total=INTEGER,
                     pending_count=INTEGER, pending_total=INTEGER),
 }
 DESCRIPTIONS = {
     DASHBOARD: "Show this paycheck, deductions and signed remainder in USD milliunits. Withhold spending guidance during review.",
-    EXPLAIN: "Explain posted spending, reserve and protected coverage, pending purchases and last import at this dashboard revision in USD milliunits.",
+    EXPLAIN: "Explain spending, coverage, pending purchases and last import in USD milliunits. Unlinked repayments and household contributions are informational and do not increase the remainder.",
     PREVIEW: "Preview an extra purchase in USD milliunits (1000 per dollar) at this dashboard revision. Nothing is recorded.",
 }
